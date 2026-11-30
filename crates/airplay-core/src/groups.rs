@@ -54,10 +54,16 @@ pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
         if explicit.as_ref().is_some_and(|id| id != &idle.0) { continue; }
         candidates.entry(idle.clone()).or_default().push(receiver.clone());
     }
+    // Multiple different idle records with the same leading ID are ambiguous.
+    let mut candidate_counts = HashMap::new();
+    for (id, _, _) in candidates.keys() {
+        *candidate_counts.entry(id.clone()).or_insert(0usize) += 1;
+    }
     for ((id, _, _), members) in candidates {
-        if members.len() != 2 { continue; }
-        // A third physical receiver already claiming this ID makes it ambiguous.
-        if resolved.iter().any(|(receiver, pair)| pair.as_ref() == Some(&id) && !members.contains(receiver)) {
+        if members.len() != 2 || candidate_counts.get(&id) != Some(&1) { continue; }
+        // A third receiver claiming this ID, even on conflicting routes, is ambiguous.
+        if evidence.iter().any(|(receiver, entry)| !members.contains(receiver)
+            && (entry.explicit.contains(&id) || entry.idle.iter().any(|idle| idle.0 == id))) {
             continue;
         }
         for member in members { resolved.insert(member, Some(id.clone())); }
@@ -144,6 +150,9 @@ mod tests {
         assert!(stereo_pairs(&[a.clone(), theater]).is_empty());
         let other = advertised("001122334466", PAIR, None, "AudioAccessory5,1");
         assert!(stereo_pairs(&[a.clone(), other]).is_empty());
+        let different_idle = "11111111-1111-4111-8111-111111111111+1+33333333-3333-4333-8333-333333333333";
+        let conflict = advertised("001122334477", different_idle, None, "AudioAccessory5,1");
+        assert!(stereo_pairs(&[a.clone(), b.clone(), conflict]).is_empty());
         let mut offline = b.clone();
         offline.available = false;
         assert!(stereo_pairs(&[a, offline]).is_empty());
