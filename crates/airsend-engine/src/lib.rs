@@ -823,11 +823,13 @@ pub async fn start_group_streaming(
     let targets = {
         let discovery = app.discovery();
         let cache = discovery.cache.lock().map_err(|e| e.to_string())?;
+        let resolved = cap_core::groups::resolve_stereo_routes(cache.values().cloned().collect());
         let devices = device_ids
             .iter()
             .map(|id| {
-                cache
-                    .get(id)
+                resolved
+                    .iter()
+                    .find(|device| &device.id == id)
                     .filter(|d| d.available)
                     .cloned()
                     .ok_or_else(|| "receiver_unavailable".to_string())
@@ -2161,13 +2163,14 @@ pub async fn set_receiver_volume(
 
 impl AppHandle {
     pub fn discovered_devices(&self) -> Result<Vec<Device>, String> {
-        Ok(self
+        let devices = self
             .discovery()
             .cache
             .lock()
             .map_err(|e| e.to_string())?
             .values()
             .cloned()
-            .collect())
+            .collect();
+        Ok(cap_core::groups::resolve_stereo_routes(devices))
     }
 }
