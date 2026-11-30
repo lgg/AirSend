@@ -75,8 +75,8 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="280" />
                 </Grid.ColumnDefinitions>
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <StackPanel x:Name="SpeakersView" Spacing="16" Padding="0,0,18,12">
+                <ScrollViewer x:Name="SpeakersScroll" VerticalScrollBarVisibility="Auto" Background="Transparent">
+                    <StackPanel x:Name="SpeakersView" Background="Transparent" Spacing="16" Padding="0,0,18,12">
                         <Grid>
                             <TextBlock x:Name="SpeakersTitle" VerticalAlignment="Center" Style="{StaticResource TitleTextBlockStyle}" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="8">

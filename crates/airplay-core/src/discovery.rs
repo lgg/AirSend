@@ -91,6 +91,18 @@ impl Device {
         port: u16,
         txt: HashMap<String, String>,
     ) -> Self {
+        // DNS-SD TXT keys are case-insensitive. Preserve an exact lowercase key
+        // if a malformed advertisement supplies duplicate spellings.
+        let mut normalized = HashMap::new();
+        for (key, value) in &txt {
+            normalized.entry(key.to_ascii_lowercase()).or_insert_with(|| value.clone());
+        }
+        for (key, value) in txt {
+            if key == key.to_ascii_lowercase() {
+                normalized.insert(key, value);
+            }
+        }
+        let txt = normalized;
         let model = txt.get("model").or_else(|| txt.get("am")).cloned();
         let hardware_id = txt
             .get("deviceid")
@@ -127,7 +139,7 @@ impl Device {
             manual: false,
             server_header: None,
             group_id: txt.get("gid").cloned(),
-            tight_sync_id: txt.get("tsid").cloned(),
+            tight_sync_id: txt.get("tsid").and_then(|id| normalize_stereo_id(id)),
             group_name: txt.get("gpn").cloned(),
             is_group_leader: txt.get("igl").is_some_and(|v| v == "1" || v == "true"),
             txt,
@@ -278,6 +290,16 @@ impl Discovery {
     }
 }
 
+/// Stereo UUIDs may use different casing or equivalent UUID spellings.
+fn normalize_stereo_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(uuid::Uuid::parse_str(id).map(|id| id.to_string())
+        .unwrap_or_else(|_| id.to_ascii_lowercase()))
+}
+
 pub fn normalize_hardware_id(id: &str) -> Option<String> {
     let hex: String = id.chars().filter(|c| *c != ':' && *c != '-').collect();
     (hex.len() == 12 && hex.chars().all(|c| c.is_ascii_hexdigit()))
@@ -287,6 +309,22 @@ pub fn normalize_hardware_id(id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::normalize_hardware_id;
+
+    #[test]
+    fn normalizes_stereo_identity_and_txt_keys() {
+        let make = |key: &str, value: &str| super::Device::from_txt(
+            "speaker._airplay._tcp.local.".into(), "speaker".into(), "speaker.local.".into(),
+            vec![], 7000, std::collections::HashMap::from([
+                ("MODEL".into(), "AudioAccessory5,1".into()), (key.into(), value.into())
+            ]),
+        );
+        let first = make("TSID", " AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE ");
+        let second = make("tsid", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        assert_eq!(first.kind, super::DeviceKind::HomePod);
+        assert_eq!(first.tight_sync_id, second.tight_sync_id);
+        assert_eq!(first.tight_sync_id.as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(make("tsid", " ").tight_sync_id.is_none());
+    }
 
     #[test]
     fn normalizes_airplay_and_raop_device_ids() {

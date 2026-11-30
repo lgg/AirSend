@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 
 namespace AirSend;
 
@@ -64,6 +65,9 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        // Catch wheel events from the entire hit-testable content, including handled child controls.
+        SpeakersView.AddHandler(UIElement.PointerWheelChangedEvent,
+            new PointerEventHandler(OnSpeakersWheel), true);
         InitializeExperience();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(WindowTitleBar);
@@ -254,11 +258,24 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnSpeakersWheel(object sender, PointerRoutedEventArgs args)
+    {
+        var wheel = args.GetCurrentPoint(SpeakersView).Properties;
+        if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0 || SpeakersScroll.ScrollableHeight <= 0)
+            return;
+        // Handle before the outer ScrollViewer to avoid double scrolling. The delta is
+        // proportional so high-resolution wheels and partial detents work as well.
+        var offset = Math.Clamp(SpeakersScroll.VerticalOffset - wheel.MouseWheelDelta / 120.0 * 48.0,
+            0.0, SpeakersScroll.ScrollableHeight);
+        SpeakersScroll.ChangeView(null, offset, null, true);
+        args.Handled = true;
+    }
+
     private void OnNavigate(NavigationView _, NavigationViewSelectionChangedEventArgs args)
     {
-        if (SpeakersView is null || AudioView is null || DiagnosticsView is null) return;
+        if (SpeakersScroll is null || AudioView is null || DiagnosticsView is null) return;
         var section = (args.SelectedItem as NavigationViewItem)?.Tag as string;
-        SpeakersView.Visibility = section == "speakers" ? Visibility.Visible : Visibility.Collapsed;
+        SpeakersScroll.Visibility = section == "speakers" ? Visibility.Visible : Visibility.Collapsed;
         AudioView.Visibility = section == "audio" ? Visibility.Visible : Visibility.Collapsed;
         DiagnosticsView.Visibility = section == "diagnostics" ? Visibility.Visible : Visibility.Collapsed;
     }
