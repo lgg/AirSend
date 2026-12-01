@@ -660,9 +660,11 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (cancelRequested) return;
+        var status = await NativeEngine.Invoke(new { command = "get_session_status" });
+        if (cancelRequested || status.GetProperty("status").GetString() != "streaming") return;
         if (standbyRoutes is not null)
             foreach (var (id, route) in standbyRoutes) active[id] = route;
-        ApplyGroupRoutes(await NativeEngine.Invoke(new { command = "get_session_status" }));
+        ApplyGroupRoutes(status);
         pendingResume = null;
         standbyRoutes = null;
         Status.Text = "";

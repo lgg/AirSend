@@ -292,12 +292,8 @@ impl Discovery {
 
 /// Stereo UUIDs may use different casing or equivalent UUID spellings.
 fn normalize_stereo_id(id: &str) -> Option<String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return None;
-    }
-    Some(uuid::Uuid::parse_str(id).map(|id| id.to_string())
-        .unwrap_or_else(|_| id.to_ascii_lowercase()))
+    uuid::Uuid::parse_str(id.trim()).ok().filter(|id| !id.is_nil())
+        .map(|id| id.to_string())
 }
 
 pub fn normalize_hardware_id(id: &str) -> Option<String> {
@@ -324,6 +320,9 @@ mod tests {
         assert_eq!(first.tight_sync_id, second.tight_sync_id);
         assert_eq!(first.tight_sync_id.as_deref(), Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         assert!(make("tsid", " ").tight_sync_id.is_none());
+        assert!(make("tsid", "local:fake").tight_sync_id.is_none());
+        assert!(make("tsid", "00000000-0000-0000-0000-000000000000").tight_sync_id.is_none());
+        assert!(make("tsid", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee+1").tight_sync_id.is_none());
     }
 
     #[test]

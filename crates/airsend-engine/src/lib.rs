@@ -874,8 +874,11 @@ impl GroupBinding {
             }
             // Use real TXT from the selected route. Local pair IDs are never
             // protocol metadata. Only current, same-identity peers contribute.
-            let peers: Vec<_> = cache.values().filter(|d| d.available
+            let mut peers: Vec<_> = cache.values().filter(|d| d.available
                 && d.receiver_id() == self.identities[index]).cloned().collect();
+            // The selected route still wins, but other routes are combined
+            // deterministically rather than in HashMap iteration order.
+            peers.sort_by(|a,b| a.id.cmp(&b.id));
             let raw = cache.get(&route.id).ok_or("receiver_unavailable")?;
             result.push(raw.descriptor(ip,&peers).map_err(|e| e.to_string())?);
         }
@@ -1425,7 +1428,8 @@ pub async fn remove_streaming(ip: String, port: u16, state: &StreamingState) -> 
         }
         let mut group = slot.take().unwrap();
         drop(slot);
-        state.control.cancel();
+        let generation = state.control.begin().generation;
+        *state.phase.lock().unwrap() = (generation,"disconnected");
         group.shutdown();
         group.stop_outputs().await;
         return Ok(());
@@ -2040,6 +2044,10 @@ pub async fn confirm_latency(
         let group_binding = stream.group_binding.clone();
         if let Err(error) = save_latency(&app, latency_ms) {
             *slot = Some(stream);
+            drop(slot);
+            // The generation changed, so the existing stream needs a new
+            // monitor even though saving preferences failed.
+            monitor_active(&app,state,generation).await;
             return Err(error);
         }
         // A receiver may reject a second RTSP session to itself. Close the old
@@ -2405,6 +2413,7 @@ pub(crate) async fn set_receiver_volume_checked(
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err("invalid_volume".into());
     }
+    let _operation = state.operation.lock().await;
     let mut slot = state.inner.lock().await;
     let active = slot.as_mut().ok_or("receiver_not_streaming")?;
     if expected_generation.is_some_and(|g| g != state.control.current()

@@ -454,7 +454,12 @@ public sealed partial class MainWindow
         var value = await NativeEngine.Invoke(new { command = "get_receiver_volumes" });
         var signature = generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + value.GetRawText();
         if (busy || quitting || epoch != uiOperationEpoch || active.Count == 0 || signature == receiverVolumeSignature) return;
-        if (FocusManager.GetFocusedElement(Root.XamlRoot) is Slider focused && ReceiverVolumes.Children.Contains(focused)) return;
+        // A focused slider can stay while values update within one session,
+        // but must be rebuilt when the engine starts a new generation.
+        var generationPrefix = generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":";
+        if (receiverVolumeSignature?.StartsWith(generationPrefix,StringComparison.Ordinal) == true
+            && FocusManager.GetFocusedElement(Root.XamlRoot) is Slider focused
+            && ReceiverVolumes.Children.Contains(focused)) return;
         receiverVolumeSignature = signature;
         ReceiverVolumes.Children.Clear();
         if (value.GetArrayLength() <= 1) return;
@@ -474,10 +479,11 @@ public sealed partial class MainWindow
                 Value = item.GetProperty("volume").GetDouble() * 100,
             };
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+            ulong changedAtEpoch = uiOperationEpoch;
             timer.Tick += async (_, _) =>
             {
                 timer.Stop();
-                if (active.Count == 0 || quitting || busy || epoch != uiOperationEpoch
+                if (active.Count == 0 || quitting || busy || changedAtEpoch != uiOperationEpoch
                     || !ReceiverVolumes.Children.Contains(slider) || receiverId is null
                     || !active.TryGetValue(receiverId,out var route) || route != (ip,port)) return;
                 try
@@ -487,10 +493,15 @@ public sealed partial class MainWindow
                         expected_receiver = receiverId });
                 }
                 catch (InvalidOperationException error) when (error.Message is "session_cancelled" or "receiver_not_streaming") { }
-                catch (Exception error) { if (epoch == uiOperationEpoch && !quitting) Status.Text = error.Message; }
+                catch (Exception error) { if (changedAtEpoch == uiOperationEpoch && !quitting) Status.Text = error.Message; }
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slider, L("Volumen de ", "Volume for ") + label);
-            slider.ValueChanged += (_, _) => { timer.Stop(); timer.Start(); };
+            slider.ValueChanged += (_, _) =>
+            {
+                timer.Stop();
+                changedAtEpoch = uiOperationEpoch;
+                if (!busy && !quitting) timer.Start();
+            };
             ReceiverVolumes.Children.Add(slider);
         }
     }

@@ -93,8 +93,8 @@ impl GroupInfo {
     pub fn apply(&self, device: &mut Device) -> bool {
         if !self.matches(device) { return false; }
         let explicit = device.tight_sync_id.clone();
-        let direct = self.fields.get("tsid").and_then(|v| uuid::Uuid::parse_str(v).ok())
-            .map(|v| v.to_string());
+        let direct = self.fields.get("tsid").and_then(|v| uuid::Uuid::parse_str(v.trim()).ok())
+            .filter(|id| !id.is_nil()).map(|v| v.to_string());
         for key in GROUP_KEYS {
             if *key != "tsid" { device.txt.remove(*key); }
         }

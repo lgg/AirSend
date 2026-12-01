@@ -31,7 +31,11 @@ pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
         }
         if let Some(id) = &device.tight_sync_id {
             if !id.starts_with("local:") {
-                entry.explicit.insert(id.clone());
+                if uuid::Uuid::parse_str(id).ok().is_some_and(|id| !id.is_nil()) {
+                    entry.explicit.insert(id.clone());
+                } else {
+                    entry.conflicting = true;
+                }
             }
         }
     }
@@ -90,6 +94,9 @@ fn flag(device: &Device, name: &str) -> bool {
 fn usable_candidate_observation(device: &Device) -> bool {
     !device.txt.contains_key(crate::group_info::UNAVAILABLE)
         && !device.txt.contains_key(crate::group_info::CONFLICT)
+        // Malformed explicit stereo evidence is a conflict, not a license
+        // to infer a different pair from the group fields.
+        && !device.txt.contains_key("tsid")
 }
 
 fn theater(device: &Device) -> bool {
@@ -332,6 +339,19 @@ mod tests {
         assert!(resolved[0].tight_sync_id.is_none());
         assert!(resolved[2].tight_sync_id.is_none());
         assert!(!stereo_pairs(&resolved).iter().any(|p| p.complete));
+    }
+    #[test]
+    fn malformed_explicit_ids_never_promote_a_group() {
+        let mut d=members(GID);
+        for member in &mut d {
+            member.tight_sync_id=Some("not-a-uuid".into());
+        }
+        assert!(stereo_pairs(&d).is_empty());
+        for member in &mut d {
+            member.tight_sync_id=None;
+            member.txt.insert("tsid".into(),"not-a-uuid".into());
+        }
+        assert!(stereo_candidates(&d).is_empty());
     }
     #[test]
     fn explicit_group_with_three_receivers_is_not_a_stereo_pair() {

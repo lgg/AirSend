@@ -169,8 +169,20 @@ public sealed partial class MainWindow
                 catch
                 {
                     BufferStatus.Text = L("No se pudo aplicar el retraso.", "Could not apply the delay.");
+                    // Keep the old UI routes until ReadSession consumes the
+                    // engine's new phase (including resume_required). Clearing
+                    // them here could suppress polling and hide Resume.
                     var status = await NativeEngine.Invoke(new { command = "get_session_status" });
-                    if (status.GetProperty("status").GetString() != "streaming") active.Clear();
+                    if (status.GetProperty("status").GetString() == "disconnected")
+                    {
+                        active.Clear();
+                        synchronized = recovering = false;
+                        pendingResume = null;
+                        standbyRoutes = null;
+                        ReceiverVolumes.Children.Clear();
+                        receiverVolumeSignature = null;
+                        RenderReceivers();
+                    }
                     throw;
                 }
             });
