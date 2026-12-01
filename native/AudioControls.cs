@@ -48,6 +48,7 @@ public sealed partial class MainWindow
         GroupHint.Text = L("Selecciona dos HomePods. Si falla un miembro, se detiene todo el grupo.",
             "Select two HomePods. If one member fails, the whole group stops.");
         GroupPlay.Content = L("Probar reproducción sincronizada", "Test synchronized playback");
+        ForgetAllStereoPairs.Content = L("Olvidar parejas locales", "Forget local pairs");
         StandbyLabel.Text = L("Liberar el altavoz durante el silencio", "Release the speaker when silent");
         StandbyMinutes.Header = L("Tiempo de silencio (minutos)", "Silence duration (minutes)");
         StandbyThreshold.Header = L("Sensibilidad al silencio (dB)", "Silence sensitivity (dB)");
@@ -65,7 +66,7 @@ public sealed partial class MainWindow
         LegacyTiming.IsEnabled = ReducedBuffer.IsEnabled = idle;
         AudioAppSource.IsEnabled = idle && (SupportsAppAudio || audioOptions.application_path is not null);
         RefreshAudio.IsEnabled = !busy;
-        StereoPairs.IsEnabled = GroupFirst.IsEnabled = GroupSecond.IsEnabled = idle;
+        StereoPairs.IsEnabled = GroupFirst.IsEnabled = GroupSecond.IsEnabled = ForgetAllStereoPairs.IsEnabled = idle;
         GroupPlay.IsEnabled = idle && GroupChoice(GroupFirst) is Receiver a && GroupChoice(GroupSecond) is Receiver b && a.Id != b.Id;
         Multiple.IsEnabled = !busy && !synchronized && !recovering;
         StandbyEnabled.IsEnabled = idle;

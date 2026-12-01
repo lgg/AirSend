@@ -844,7 +844,10 @@ impl GroupBinding {
                     && d.supports_airplay2 && d.id.to_ascii_lowercase().contains("._airplay._tcp.")
                     && d.tight_sync_id == self.pair_id))).collect();
             // The same deterministic preference as the native Speakers UI.
-            matching.sort_by_key(|d| (!d.id.to_ascii_lowercase().contains("._airplay._tcp."), d.id.as_str()));
+            matching.sort_by(|a,b| {
+                let airplay = |d: &Device| d.id.to_ascii_lowercase().contains("._airplay._tcp.");
+                airplay(b).cmp(&airplay(a)).then_with(|| a.id.cmp(&b.id))
+            });
             let route = matching.first().ok_or("receiver_unavailable")?;
             routes.push(route.id.clone());
         }
@@ -940,7 +943,7 @@ fn group_selection(app: &AppHandle, device_ids: &[String], stereo_pair: bool) ->
         {
             return Err("incomplete_stereo_pair".into());
         }
-        if stereo_pair && devices[0].port == devices[1].port
+        if devices[0].port == devices[1].port
             && devices[0].addresses.iter().any(|ip| devices[1].addresses.contains(ip))
         {
             return Err("group_requires_two_receivers".into());
@@ -950,11 +953,7 @@ fn group_selection(app: &AppHandle, device_ids: &[String], stereo_pair: bool) ->
         let targets = devices
             .into_iter()
             .map(|d| {
-                let ip = d
-                    .addresses
-                    .iter()
-                    .find(|ip| ip.is_ipv4())
-                    .or(d.addresses.first())
+                let ip = cap_core::group_info::preferred_ip(&d)
                     .ok_or_else(|| "receiver_unavailable".to_string())?;
                 let preferences = get_receiver_preferences(app.clone(), d.receiver_id())?;
                 Ok((ip.to_string(), d.port, d.name, preferences.volume))
@@ -984,10 +983,22 @@ pub(crate) async fn start_group_streaming_checked(
     state: &StreamingState, expected_pair: Option<String>,
 ) -> Result<Vec<StreamingInfo>, String> {
     cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
-    let selection = group_selection(&app, &device_ids, stereo_pair)?;
-    if expected_pair.as_ref().is_some_and(|id| selection.pair_id.as_ref() != Some(id)) {
+    if state.standby.lock().unwrap().is_some() {
+        return Err("resume_required".into());
+    }
+    let local_expected = stereo_pair && expected_pair.as_deref().is_some_and(|id| id.starts_with("local:"));
+    // An expired observation may be refreshed if the native UI supplied the
+    // exact confirmed identity. Without that identity, never guess a pair.
+    let initial = match group_selection(&app, &device_ids, stereo_pair) {
+        Ok(selection) => Some(selection),
+        Err(_) if local_expected => None,
+        Err(error) => return Err(error),
+    };
+    if initial.as_ref().is_some_and(|s| expected_pair.as_ref().is_some_and(|id| s.pair_id.as_ref() != Some(id))) {
         return Err("stereo_candidate_changed".into());
     }
+    let local = local_expected || initial.as_ref().and_then(|s| s.pair_id.as_deref())
+        .is_some_and(|id| id.starts_with("local:"));
     let mut token = state.control.begin();
     let generation = token.generation;
     let _operation = state.operation.lock().await;
@@ -996,9 +1007,13 @@ pub(crate) async fn start_group_streaming_checked(
     }
     // Before playing a locally confirmed pair, recheck /info under the same
     // operation lock used by streaming. Never substitute a different receiver.
-    if stereo_pair && selection.pair_id.as_deref().is_some_and(|id| id.starts_with("local:"))
-        && state.inner.lock().await.is_none()
-    {
+    if local {
+        // Probing during another live session is deliberately avoided.
+        // Stop that session before changing to a locally confirmed pair.
+        if state.inner.lock().await.is_some() {
+            monitor_active(&app, state, generation).await;
+            return Err("stop_before_local_pair".into());
+        }
         let refreshed = tokio::select! {
             biased;
             _ = token.cancelled() => return Err("session_cancelled".into()),
@@ -1014,7 +1029,8 @@ pub(crate) async fn start_group_streaming_checked(
         }
     }
     let selection = match group_selection(&app, &device_ids, stereo_pair) {
-        Ok(current) if selection.same_selection(&current) => current,
+        Ok(current) if initial.as_ref().map_or(true, |s| s.same_selection(&current))
+            && expected_pair.as_ref().map_or(true, |id| current.pair_id.as_ref() == Some(id)) => current,
         _ => {
             monitor_active(&app, state, generation).await;
             return Err("stereo_candidate_changed".into());
@@ -2348,29 +2364,46 @@ impl AppHandle {
     async fn refresh_homepod_group_metadata_locked(&self, force: bool) -> Result<bool, String> {
         let state = self.discovery();
         let raw: Vec<_> = state.cache.lock().map_err(|e| e.to_string())?.values().cloned().collect();
-        let mut due = {
+        let due = {
             let cached = state.group_info.lock().map_err(|e| e.to_string())?;
-            raw.iter().filter(|d| cap_core::group_info::eligible(d)
+            let mut due = raw.iter().filter(|d| cap_core::group_info::eligible(d)
                 && (force || cached.get(&d.id).map_or(true, |o| !cap_core::group_info::same_route(&o.route,d)
-                    || o.at.elapsed() >= GROUP_INFO_REFRESH))).cloned().collect::<Vec<_>>()
-        };
-        due.sort_by(|a,b| a.id.cmp(&b.id));
-        // Bound each polling pass; timeouts are concurrent, not per-device serial waits.
-        let mut tasks = tokio::task::JoinSet::new();
-        for d in due.into_iter().take(16) {
-            tasks.spawn(async move {
-                let info = cap_core::group_info::probe(&d).await;
-                (d, info)
+                    || o.at.elapsed() >= GROUP_INFO_REFRESH))).cloned().collect::<Vec<_>>();
+            // Oldest or never observed first, not lexical service-name order.
+            due.sort_by(|a,b| {
+                let at = |d: &Device| cached.get(&d.id).filter(|o| cap_core::group_info::same_route(&o.route,d)).map(|o| o.at);
+                at(a).cmp(&at(b)).then_with(|| a.id.cmp(&b.id))
             });
+            due
+        };
+        if force && due.len() > 64 {
+            return Err("stereo_topology_too_large".into());
         }
+        // Regular passes are bounded to 16. A forced pass checks all eligible
+        // routes, in bounded concurrent batches, or fails rather than silently
+        // reusing unchecked topology from a larger network.
+        let limit = if force { due.len() } else { due.len().min(16) };
         let mut observations = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            if let Ok(value) = result { observations.push(value); }
+        for batch in due[..limit].chunks(16) {
+            let mut tasks = tokio::task::JoinSet::new();
+            for route in batch {
+                let d = route.clone();
+                tasks.spawn(async move {
+                    let info = cap_core::group_info::probe(&d).await;
+                    (d, info)
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                if let Ok(value) = result { observations.push(value); }
+            }
         }
         let cache = state.cache.lock().map_err(|e| e.to_string())?;
         let mut cached = state.group_info.lock().map_err(|e| e.to_string())?;
         let old_len = cached.len();
-        cached.retain(|id,o| cache.get(id).is_some_and(|d| cap_core::group_info::same_route(&o.route,d)));
+        // A cancelled or failed task must not leave an old observation
+        // masquerading as part of this forced refresh.
+        cached.retain(|id,o| cache.get(id).is_some_and(|d| cap_core::group_info::same_route(&o.route,d))
+            && (!force || observations.iter().any(|(d,_)| &d.id == id)));
         let mut changed = old_len != cached.len();
         for (route, info) in observations {
             if !cache.get(&route.id).is_some_and(|d| cap_core::group_info::same_route(&route,d)) {
@@ -2428,6 +2461,14 @@ impl AppHandle {
         Ok(self.stereo_snapshot()?.0)
     }
 
+    pub async fn forget_all_homepod_pairs(&self) -> Result<(), String> {
+        let _operation = self.streaming().operation.lock().await;
+        if self.streaming().inner.lock().await.is_some() || self.streaming().standby.lock().unwrap().is_some() {
+            return Err("receiver_in_use".into());
+        }
+        self.store().delete_prefix("confirmed_homepod_pair:")
+    }
+
     pub async fn confirm_homepod_pair(&self, id: String, enabled: bool) -> Result<(), String> {
         let _operation = self.streaming().operation.lock().await;
         if self.streaming().inner.lock().await.is_some() || self.streaming().standby.lock().unwrap().is_some() {
@@ -2452,5 +2493,75 @@ impl AppHandle {
         } else {
             self.store().delete(&key)
         }
+    }
+}
+
+#[cfg(test)]
+mod group_binding_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const PAIR: &str = "11111111-1111-4111-8111-111111111111";
+    const OTHER: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn route(mac: &str, service: &str, ip: &str, pair: &str) -> Device {
+        let mut d=Device::from_txt(format!("{service}._airplay._tcp.local."),"Example speaker".into(),
+            format!("{service}.local."),vec![ip.parse().unwrap()],7000,HashMap::from([
+                ("deviceid".into(),mac.into()),("model".into(),"AudioAccessory5,1".into()),
+                ("tsid".into(),pair.into()),
+            ]));
+        d.supports_airplay2=true;
+        d
+    }
+    #[test]
+    fn recovery_uses_physical_identity_and_keeps_volumes_not_old_endpoints() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let first=route("020000000001","a","192.0.2.1",PAIR);
+        let second=route("020000000002","b","192.0.2.2",PAIR);
+        let binding=GroupBinding { identities:vec![first.receiver_id(),second.receiver_id()],
+            pair_id:Some(PAIR.into()) };
+        let old=vec![("192.0.2.1".into(),7000,"A".into(),0.3),
+            ("192.0.2.2".into(),7000,"B".into(),0.6)];
+        let renamed=route("020000000001","renamed","192.0.2.10",PAIR);
+        let stranger=route("020000000003","a","192.0.2.1",OTHER);
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            for d in [renamed.clone(),second.clone(),stranger] { cache.insert(d.id.clone(),d); }
+        }
+        let current=binding.current_targets(&app,&old).unwrap();
+        assert_eq!(current[0].0,"192.0.2.10");
+        assert_eq!(current[1].0,"192.0.2.2");
+        assert_eq!(current[0].3,0.3);
+        assert_eq!(current[1].3,0.6);
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            cache.get_mut(&renamed.id).unwrap().tight_sync_id=Some(OTHER.into());
+        }
+        assert!(binding.current_targets(&app,&old).is_err());
+    }
+    #[test]
+    fn duplicate_group_endpoint_is_rejected_even_for_synchronized_test() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let a=route("020000000001","a","192.0.2.1",PAIR);
+        let b=route("020000000002","b","192.0.2.1",PAIR);
+        let ids=vec![a.id.clone(),b.id.clone()];
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            for d in [a,b] { cache.insert(d.id.clone(),d); }
+        }
+        assert!(group_selection(&app,&ids,false).is_err());
+        assert!(group_selection(&app,&ids,true).is_err());
+    }
+    #[tokio::test]
+    async fn forget_all_removes_only_local_pair_confirmations() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        app.store().set("confirmed_homepod_pair:local:example",serde_json::Value::Bool(true)).unwrap();
+        app.store().set("receiver:example",serde_json::json!({"volume":0.5})).unwrap();
+        app.forget_all_homepod_pairs().await.unwrap();
+        assert!(app.store().get("confirmed_homepod_pair:local:example").is_none());
+        assert!(app.store().get("receiver:example").is_some());
     }
 }

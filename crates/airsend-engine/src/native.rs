@@ -12,6 +12,8 @@ use crate::AppHandle;
 #[derive(Default)]
 struct Updates {
     discovery: AtomicU64,
+    devices_query: tokio::sync::Mutex<()>,
+    last_snapshot: Mutex<Option<Value>>,
     error: Mutex<Option<Value>>,
 }
 
@@ -240,19 +242,35 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
             host.updates.discovery.fetch_add(1, Ordering::Release);
             Ok(Value::Null)
         }
+        "forget_all_homepod_pairs" => {
+            app.forget_all_homepod_pairs().await?;
+            host.updates.discovery.fetch_add(1, Ordering::Release);
+            Ok(Value::Null)
+        }
         "devices" => {
             let since: Option<u64> = argument(&mut request, "since")?;
-            if app.store().get("stereo_pairs_visible").and_then(|v| v.as_bool()).unwrap_or(true)
-                && app.refresh_homepod_group_metadata().await?
+            let _query = host.updates.devices_query.lock().await;
+            if app.store().get("stereo_pairs_visible").and_then(|v| v.as_bool()).unwrap_or(true) {
+                let _ = app.refresh_homepod_group_metadata().await?;
+            }
+            let (mut devices, candidates) = app.stereo_snapshot()?;
+            devices.sort_by(|a,b| a.id.cmp(&b.id));
+            let mut snapshot = json!({ "devices": devices, "stereo_candidates": candidates });
+            // A time-based expiry can change a pair without any DNS-SD event.
+            // Compare effective snapshots, not only raw discovery revisions.
             {
-                host.updates.discovery.fetch_add(1, Ordering::Release);
+                let mut last = host.updates.last_snapshot.lock().map_err(|e| e.to_string())?;
+                if last.as_ref() != Some(&snapshot) {
+                    *last = Some(snapshot.clone());
+                    host.updates.discovery.fetch_add(1, Ordering::Release);
+                }
             }
             let revision = host.updates.discovery.load(Ordering::Acquire);
             if since == Some(revision) {
                 Ok(Value::Null)
             } else {
-                let (devices, candidates) = app.stereo_snapshot()?;
-                Ok(json!({ "revision": revision, "devices": devices, "stereo_candidates": candidates }))
+                snapshot["revision"] = json!(revision);
+                Ok(snapshot)
             }
         }
         "take_error" => serialize(host.updates.error.lock().unwrap().take()),

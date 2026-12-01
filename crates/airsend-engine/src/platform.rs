@@ -104,6 +104,11 @@ impl Settings {
         })
     }
 
+    pub(crate) fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
+        if prefix.is_empty() { return Err("empty settings prefix".into()); }
+        self.update(|values| values.retain(|key, _| !key.starts_with(prefix)))
+    }
+
     fn update(&self, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
         let mut current = self.values.lock().map_err(|error| error.to_string())?;
         let mut next = current.clone();

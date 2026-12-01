@@ -32,7 +32,9 @@ on both connections; HomePod owns its channel configuration.
 - If the live topology no longer matches, the local card is not usable.
   Confirmation cannot distinguish a later, identically advertised multiroom
   group of the same two receivers; forget the local confirmation when unlinking
-  a Home pair. A complete automatic solution requires additional trustworthy
+  a Home pair. The group settings also provide a Forget local pairs action
+that works even when the previous pair is no longer visible. A complete
+automatic solution requires additional trustworthy
   native cluster/Home metadata that is not available in these observations.
 
 ## Playback
@@ -42,7 +44,9 @@ periodic /info polling for group candidates is skipped. Confirming a pair
 does not start playback; select the new card and use the existing Send action.
 An active or selected individual remains visible until explicitly switched.
 The group is revalidated against live identities and routes at start.
-Local confirmations get a fresh /info check before an idle start. The
+Local confirmations get a fresh /info check before an idle start, including
+after cached metadata expires. Switching directly from an active session to
+a local pair requires Stop first. The
 existing two-receiver synchronized playback path is used. A retained card
 for a disappearing active group permits Stop, not a stale new start.
 Standby resume, latency renegotiation and transport recovery preserve the

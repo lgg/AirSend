@@ -34,6 +34,13 @@ pub fn eligible(device: &Device) -> bool {
 
 /// Check the identity, endpoint and original group advertisement before using
 /// an observation. A newer mDNS change invalidates the older /info result.
+pub fn preferred_ip(device: &Device) -> Option<std::net::IpAddr> {
+    // Stable across DNS-SD address ordering, and shared by the /info probe and
+    // group connection selection. Do not silently probe a different endpoint.
+    device.addresses.iter().copied().filter(|ip| ip.is_ipv4()).min()
+        .or_else(|| device.addresses.iter().copied().min())
+}
+
 pub fn same_route(a: &Device, b: &Device) -> bool {
     eligible(a) && eligible(b) && a.id == b.id && a.hardware_id == b.hardware_id
         && a.model == b.model && a.port == b.port && a.addresses.len() == b.addresses.len()
@@ -149,8 +156,8 @@ async fn request_info(addr: SocketAddr) -> Option<GroupInfo> {
 
 pub async fn probe(device: &Device) -> Option<GroupInfo> {
     if !eligible(device) { return None; }
-    let ip = device.addresses.iter().find(|ip| ip.is_ipv4()).or(device.addresses.first())?;
-    let info = timeout(Duration::from_secs(4), request_info(SocketAddr::new(*ip, device.port)))
+    let ip = preferred_ip(device)?;
+    let info = timeout(Duration::from_secs(4), request_info(SocketAddr::new(ip, device.port)))
         .await.ok().flatten()?;
     info.matches(device).then_some(info)
 }

@@ -118,6 +118,7 @@
                                     </StackPanel>
                                     <ToggleSwitch x:Name="StereoPairs" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" Toggled="OnStereoPairs" />
                                 </Grid>
+                                <Button x:Name="ForgetAllStereoPairs" Click="OnForgetAllStereoPairs" />
                                 <TextBlock x:Name="GroupHint" TextWrapping="Wrap" Opacity="0.75" />
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>

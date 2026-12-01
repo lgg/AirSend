@@ -588,6 +588,8 @@ public sealed partial class MainWindow : Window
         SetMuteStatus("off");
         SetAppCaptureWaiting(false);
         Status.Text = "";
+        // Remove retained active-only cards even when no DNS-SD event follows.
+        RenderReceivers();
     }
 
     private async void OnPlay(object sender, RoutedEventArgs args) => await Run(async () =>
@@ -625,6 +627,8 @@ public sealed partial class MainWindow : Window
 
     private string? AirPlayError(string code) => code switch
     {
+        "stop_before_local_pair" => L("Detén la reproducción antes de elegir una pareja confirmada.", "Stop playback before choosing a locally confirmed pair."),
+        "stereo_topology_too_large" => L("Hay demasiados receptores para verificar la pareja de forma segura.", "Too many receivers to safely verify this pair."),
         "stereo_candidate_changed" => L("La topología cambió. Actualiza la lista y vuelve a elegir la pareja.", "The speaker topology changed. Refresh the list and choose the pair again."),
         "incomplete_stereo_pair" => L("Pareja estéreo incompleta.", "Incomplete stereo pair."),
         "stream: authentication" => L("El altavoz rechazó la conexión. Revisa los permisos de AirPlay en Casa.",
@@ -724,6 +728,15 @@ public sealed partial class MainWindow : Window
         if (sender is not Button { Tag: Receiver receiver } || active.Count != 0 || recovering || pendingResume is not null) return;
         if (!await Ask(L("¿Olvidar la confirmación local?", "Forget the local Home pair confirmation?"))) return;
         await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["stereo:".Length..], enabled = false });
+        await ReadDevices();
+    });
+
+    private async void OnForgetAllStereoPairs(object sender, RoutedEventArgs args) => await Run(async () =>
+    {
+        if (active.Count != 0 || recovering || pendingResume is not null) return;
+        if (!await Ask(L("¿Olvidar todas las parejas confirmadas localmente? No cambia Casa.",
+            "Forget all locally confirmed pairs? Apple Home will not change."))) return;
+        await NativeEngine.Invoke(new { command = "forget_all_homepod_pairs" });
         await ReadDevices();
     });
 
