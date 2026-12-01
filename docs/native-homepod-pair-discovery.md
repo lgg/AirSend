@@ -60,7 +60,9 @@ a replacement group's volume. Session generation checks are performed after
 acquiring the operation lock and before replacing a pending resume or a
 recovered stream. Starting a group or changing latency advances the session
 generation only if the originally observed generation is still current.
-Stop cancels queued master-volume changes. The native Cancel action keeps the UI
+Adding an individual receiver also checks for a pending standby resume
+before advancing the generation. Removing the final output does not cancel
+a newer queued command. Stop cancels queued master-volume changes. The native Cancel action keeps the UI
 busy until in-flight preparation and cleanup finish. UI group starts carry the
 selected physical member identities as well as the expected pair ID; a stale
 card cannot silently switch to different speakers with the same advertised ID.

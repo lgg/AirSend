@@ -1232,6 +1232,7 @@ pub async fn add_streaming(
     latency_ms: Option<u32>,
     state: &StreamingState,
 ) -> Result<StreamingInfo, String> {
+    let previous_generation = state.control.current();
     if let Some(requested) = latency_ms {
         cap_core::streaming::validate_latency_ms(requested).map_err(|e| e.to_string())?;
     }
@@ -1245,8 +1246,17 @@ pub async fn add_streaming(
         return Err("invalid_volume".into());
     }
     resolve_descriptor(&app, device_id.as_deref(), parsed, port, &name)?;
-    let mut token = state.control.begin();
     let _operation = state.operation.lock().await;
+    if previous_generation != state.control.current() {
+        return Err("session_cancelled".into());
+    }
+    // A native session monitor can move the stream to standby while an Add
+    // request is waiting for operation. Do not invalidate the pending resume
+    // or silently start a single receiver in place of that session.
+    if state.standby.lock().unwrap().is_some() {
+        return Err("resume_required".into());
+    }
+    let mut token = state.control.begin_if_current(previous_generation).ok_or("session_cancelled")?;
     if token.generation != state.control.current() {
         return Err("session_cancelled".into());
     }
@@ -1450,6 +1460,16 @@ pub async fn stop_streaming(app: AppHandle, state: &StreamingState) -> Result<()
     Ok(())
 }
 
+// Removing the final output must not publish a new generation: another
+// start or Stop may already have published its token while waiting for the
+// operation lock. The old monitor sees the empty slot and exits.
+fn mark_removed_stream(state: &StreamingState, generation: u64) {
+    let mut phase = state.phase.lock().unwrap();
+    if state.control.current() == generation {
+        *phase = (generation,"disconnected");
+    }
+}
+
 pub async fn remove_streaming(ip: String, port: u16, state: &StreamingState) -> Result<(), String> {
     let _operation = state.operation.lock().await;
     let mut slot = state.inner.lock().await;
@@ -1461,9 +1481,9 @@ pub async fn remove_streaming(ip: String, port: u16, state: &StreamingState) -> 
             return Err("receiver_not_streaming".into());
         }
         let mut group = slot.take().unwrap();
+        let generation = group.generation.load(std::sync::atomic::Ordering::SeqCst);
         drop(slot);
-        let generation = state.control.begin().generation;
-        *state.phase.lock().unwrap() = (generation,"disconnected");
+        mark_removed_stream(state,generation);
         group.shutdown();
         group.stop_outputs().await;
         return Ok(());
@@ -1486,9 +1506,7 @@ pub async fn remove_streaming(ip: String, port: u16, state: &StreamingState) -> 
         if let Some(mut empty) = slot.take() {
             let generation = empty.generation.load(std::sync::atomic::Ordering::SeqCst);
             empty.shutdown();
-            if state.control.current() == generation {
-                *state.phase.lock().unwrap() = (generation,"disconnected");
-            }
+            mark_removed_stream(state,generation);
         }
     }
     Ok(())
@@ -2226,6 +2244,47 @@ mod standby_session_tests {
         assert_eq!(state.control.current(),generation);
         assert_eq!(state.standby.lock().unwrap().as_ref().unwrap().generation,generation);
     }
+    #[tokio::test]
+    async fn add_waiting_for_standby_does_not_invalidate_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        let state = app.streaming();
+        let generation = state.control.begin().generation;
+        let operation = state.operation.lock().await;
+        let other = app.clone();
+        let task = tokio::spawn(async move {
+            add_streaming(other.clone(), None, "192.0.2.10".into(), Some(7000),
+                Some("Example speaker".into()), Some(0.2), Some(3000), other.streaming()).await
+        });
+        tokio::task::yield_now().await;
+        *state.standby.lock().unwrap() = Some(PendingResume {
+            generation, targets: Vec::new(), latency_ms: 3000,
+            group_mode: false, group_binding: None,
+        });
+        emit_session(&app,generation,"standby");
+        drop(operation);
+        let result=task.await.unwrap();
+        assert!(matches!(result,Err(error) if error=="resume_required"));
+        assert_eq!(state.control.current(),generation);
+        assert_eq!(get_session_status(state).await.unwrap()["status"],"standby");
+        assert_eq!(state.standby.lock().unwrap().as_ref().unwrap().generation,generation);
+    }
+
+    #[tokio::test]
+    async fn removal_does_not_cancel_a_newer_operation_or_overwrite_its_phase() {
+        let state = StreamingState::default();
+        let old = state.control.begin().generation;
+        *state.phase.lock().unwrap() = (old,"streaming");
+        let mut next = state.control.begin();
+        *state.phase.lock().unwrap() = (next.generation,"preparing");
+        mark_removed_stream(&state,old);
+        assert_eq!(state.control.current(),next.generation);
+        assert_eq!(*state.phase.lock().unwrap(),(next.generation,"preparing"));
+        assert!(tokio::time::timeout(Duration::from_millis(10),next.cancelled()).await.is_err());
+        mark_removed_stream(&state,next.generation);
+        assert_eq!(get_session_status(&state).await.unwrap()["status"],"disconnected");
+    }
+
     #[tokio::test]
     async fn old_phase_cannot_overwrite_current_session_state() {
         let directory=tempfile::tempdir().unwrap();
