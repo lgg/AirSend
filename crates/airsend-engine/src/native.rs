@@ -241,6 +241,9 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
         }
         "devices" => {
             let since: Option<u64> = argument(&mut request, "since")?;
+            if app.refresh_homepod_group_metadata().await? {
+                host.updates.discovery.fetch_add(1, Ordering::Release);
+            }
             let revision = host.updates.discovery.load(Ordering::Acquire);
             if since == Some(revision) {
                 Ok(Value::Null)
@@ -255,6 +258,10 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
             app.store()
                 .set("language", argument::<Value>(&mut request, "language")?)?,
         ),
+        "get_stereo_pairs_visible" => serialize(app.store().get("stereo_pairs_visible")
+            .and_then(|v| v.as_bool()).unwrap_or(true)),
+        "save_stereo_pairs_visible" => serialize(app.store().set("stereo_pairs_visible",
+            Value::Bool(argument(&mut request, "enabled")?))?),
         "get_theme" => serialize(app.store().get("theme")),
         "save_theme" => {
             let theme: String = argument(&mut request, "theme")?;

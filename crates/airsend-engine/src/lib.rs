@@ -147,7 +147,17 @@ pub struct LastDevice {
 pub struct DiscoveryState {
     inner: Mutex<Option<Discovery>>,
     cache: Mutex<HashMap<String, Device>>,
+    group_info: Mutex<HashMap<String, GroupObservation>>,
 }
+
+struct GroupObservation {
+    route: Device,
+    at: Instant,
+    info: Option<cap_core::group_info::GroupInfo>,
+}
+
+const GROUP_INFO_REFRESH: Duration = Duration::from_secs(12);
+const GROUP_INFO_MAX_AGE: Duration = Duration::from_secs(30);
 
 /// Mantiene la sesión RTSP autenticada con el HomePod. Por ahora, sólo una a la
 /// vez (alcance MVP: un solo HomePod). El Connection no es Send/Sync trivial
@@ -2163,7 +2173,73 @@ pub async fn set_receiver_volume(
 }
 
 impl AppHandle {
+    /// Refresh only known HomePod routes while no stream or start/stop operation is active.
+    /// No IP scanning, authentication, playback or raw response logging.
+    pub async fn refresh_homepod_group_metadata(&self) -> Result<bool, String> {
+        let Ok(_operation) = self.streaming().operation.try_lock() else { return Ok(false); };
+        if self.streaming().inner.try_lock().map_or(true, |s| s.is_some()) {
+            return Ok(false);
+        }
+        let state = self.discovery();
+        let raw: Vec<_> = state.cache.lock().map_err(|e| e.to_string())?.values().cloned().collect();
+        let mut due = {
+            let cached = state.group_info.lock().map_err(|e| e.to_string())?;
+            raw.iter().filter(|d| cap_core::group_info::eligible(d)
+                && cached.get(&d.id).map_or(true, |o| !cap_core::group_info::same_route(&o.route,d)
+                    || o.at.elapsed() >= GROUP_INFO_REFRESH)).cloned().collect::<Vec<_>>()
+        };
+        due.sort_by(|a,b| a.id.cmp(&b.id));
+        // Bound each polling pass; timeouts are concurrent, not per-device serial waits.
+        let mut tasks = tokio::task::JoinSet::new();
+        for d in due.into_iter().take(16) {
+            tasks.spawn(async move {
+                let info = cap_core::group_info::probe(&d).await;
+                (d, info)
+            });
+        }
+        let mut observations = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(value) = result { observations.push(value); }
+        }
+        let cache = state.cache.lock().map_err(|e| e.to_string())?;
+        let mut cached = state.group_info.lock().map_err(|e| e.to_string())?;
+        let old_len = cached.len();
+        cached.retain(|id,o| cache.get(id).is_some_and(|d| cap_core::group_info::same_route(&o.route,d)));
+        let mut changed = old_len != cached.len();
+        for (route, info) in observations {
+            if !cache.get(&route.id).is_some_and(|d| cap_core::group_info::same_route(&route,d)) {
+                continue;
+            }
+            changed |= cached.get(&route.id).map_or(true, |o| o.info != info);
+            cached.insert(route.id.clone(), GroupObservation {route,at:Instant::now(),info});
+        }
+        Ok(changed)
+    }
+
+    fn group_observations(&self, mut raw: Vec<Device>) -> Vec<Device> {
+        if let Ok(cached) = self.discovery().group_info.lock() {
+            for d in &mut raw {
+                if let Some(observation) = cached.get(&d.id) {
+                    if cap_core::group_info::same_route(&observation.route,d) {
+                        if observation.at.elapsed() <= GROUP_INFO_MAX_AGE {
+                            if let Some(info) = &observation.info {
+                                if info.apply(d) { continue; }
+                            }
+                        }
+                        // A failed/expired probe must not turn a stale group into
+                        // a local stereo candidate. Explicit mDNS TSID remains valid.
+                        d.group_id = None;
+                        d.txt.remove("gid");
+                        d.txt.remove("pgid");
+                    }
+                }
+            }
+        }
+        raw
+    }
+
     fn resolve_stereo_snapshot(&self, raw: Vec<Device>) -> (Vec<Device>, Vec<cap_core::groups::StereoCandidate>) {
+        let raw = self.group_observations(raw);
         // Candidate detection must see raw conflicts, not only normalized TSIDs.
         let candidates = cap_core::groups::stereo_candidates(&raw);
         let mut devices = cap_core::groups::resolve_stereo_routes(raw);
@@ -2193,7 +2269,7 @@ impl AppHandle {
             // Validate against the same live topology used for playback; do not
             // allow an arbitrary pair supplied by the UI or by stale selection.
             let cache = self.discovery().cache.lock().map_err(|e| e.to_string())?;
-            let raw: Vec<_> = cache.values().cloned().collect();
+            let raw = self.group_observations(cache.values().cloned().collect());
             if !cap_core::groups::stereo_candidates(&raw).iter().any(|c| c.id == id) {
                 return Err("stereo_candidate_changed".into());
             }

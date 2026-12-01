@@ -14,3 +14,4 @@ pub use streaming::{open_live_stream, play_test_tone, StreamError, StreamHandle,
 pub mod stream_metrics;
 
 pub mod groups;
+pub mod group_info;

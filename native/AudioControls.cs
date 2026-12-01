@@ -82,6 +82,7 @@ public sealed partial class MainWindow
             await LoadPreferences();
             Localize();
             Multiple.IsOn = (await NativeEngine.Invoke(new { command = "get_multi_device" })).GetBoolean();
+            StereoPairs.IsOn = (await NativeEngine.Invoke(new { command = "get_stereo_pairs_visible" })).GetBoolean();
             ReducedBuffer.IsOn = (await NativeEngine.Invoke(new { command = "get_experimental_local_buffer" })).GetBoolean();
             var volume = await NativeEngine.Invoke(new { command = "get_volume" });
             Volume.Value = volume.ValueKind == JsonValueKind.Number ? volume.GetDouble() * 100 : 20;
@@ -238,9 +239,22 @@ public sealed partial class MainWindow
         });
     }
 
-    private void OnStereoPairs(object sender, RoutedEventArgs args)
+    private async void OnStereoPairs(object sender, RoutedEventArgs args)
     {
-        if (initialized && !applyingSettings && !busy) RenderReceivers();
+        if (!initialized || applyingSettings || busy) return;
+        var enabled = StereoPairs.IsOn == true;
+        await Run(async () =>
+        {
+            try { await NativeEngine.Invoke(new { command = "save_stereo_pairs_visible", enabled }); }
+            catch
+            {
+                applyingSettings = true;
+                try { StereoPairs.IsOn = !enabled; }
+                finally { applyingSettings = false; }
+                throw;
+            }
+            RenderReceivers();
+        });
     }
 
     private static Receiver? GroupChoice(ComboBox box) => (box.SelectedItem as ComboBoxItem)?.Tag as Receiver;

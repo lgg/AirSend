@@ -17,6 +17,7 @@ mdns-sd = { workspace = true }
 async-trait = "0.1"
 uuid = "1"
 base64 = "0.22"
+plist = "1"
 
 # Reviewed DavidTIBO/airplay2-rs revision 9edef328, vendored with local clock
 # validation/regression fixes. Provenance and original license are retained in

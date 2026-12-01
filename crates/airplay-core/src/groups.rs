@@ -82,6 +82,11 @@ fn flag(device: &Device, name: &str) -> bool {
     device.txt.get(name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn theater(device: &Device) -> bool {
+    flag(device, "psgtp") || ["psgid", "pgmid", "pgms"].iter()
+        .any(|k| device.txt.get(*k).is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// A plausible two-member group is not sufficient proof of native stereo.
 /// This is only a candidate, even with reciprocal parent/leader evidence.
 /// Reject ambiguous routes, theater groups, duplicates and a third member.
@@ -95,7 +100,7 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         let [leader] = routes.as_slice() else { continue; };
         if leader.kind != DeviceKind::HomePod || !leader.supports_airplay2
             || leader.hardware_id.is_none() || !leader.is_group_leader
-            || !flag(leader, "gcgl") || flag(leader, "psgtp")
+            || !flag(leader, "gcgl") || theater(leader)
             || leader.txt.contains_key("pgid") || leader.tight_sync_id.is_some()
             || leader.addresses.is_empty() { continue; }
         let Some((root, gid)) = leader.group_id.as_deref().and_then(compound_gid) else { continue; };
@@ -108,8 +113,10 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         let Some((_, paths)) = matching.into_iter().find(|(id, _)| id.as_str() != leader_id) else { continue; };
         let [member] = paths.as_slice() else { continue; };
         if member.kind != DeviceKind::HomePod || !member.supports_airplay2 || member.hardware_id.is_none()
+            || member.model.is_none() || member.model != leader.model
+            || (member.port == leader.port && member.addresses.iter().any(|ip| leader.addresses.contains(ip)))
             || member.is_group_leader || !flag(member, "gcgl") || !flag(member, "pgcgl")
-            || flag(member, "psgtp") || member.tight_sync_id.is_some() || member.addresses.is_empty()
+            || theater(member) || member.tight_sync_id.is_some() || member.addresses.is_empty()
             || member.group_id.as_deref().and_then(compound_gid).map_or(true, |(_, g)| g != gid)
             || member.txt.get("pgid").and_then(|v| compound_gid(v)).map_or(true, |(_, g)| g != gid)
         { continue; }
@@ -196,7 +203,8 @@ mod tests {
             txt.insert("pgcgl".into(), "1".into());
         }
         let mut d = Device::from_txt(format!("{mac}._airplay._tcp.local."), "Example speaker".into(),
-            format!("{mac}.local."), vec!["192.0.2.10".parse().unwrap()], 7000, txt);
+            format!("{mac}.local."), vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(192,0,2,
+                u8::from_str_radix(&mac[10..],16).unwrap()))], 7000, txt);
         d.supports_airplay2 = true;
         d
     }
@@ -239,6 +247,12 @@ mod tests {
         assert!(stereo_candidates(&d).is_empty());
         let mut d = members(GID);
         d[1].is_group_leader=true;
+        assert!(stereo_candidates(&d).is_empty());
+        let mut d = members(GID);
+        d[1].addresses=d[0].addresses.clone();
+        assert!(stereo_candidates(&d).is_empty());
+        let mut d = members(GID);
+        d[1].model=Some("AudioAccessory6,1".into());
         assert!(stereo_candidates(&d).is_empty());
         let mut d = members(GID);
         d[1].hardware_id=None;
