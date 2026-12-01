@@ -14,6 +14,8 @@ on both connections; HomePod owns its channel configuration.
   claimants are not accepted as a stereo pair. Empty, nil, malformed and
   compound TSIDs do not establish native stereo. Contradictory duplicate TXT
   keys or malformed TSIDs on alternate live routes also block grouping.
+  Conflicting gid/pgid variants retain all recognizable roots so a third
+  physical receiver cannot disappear from the ambiguity check.
 - Compound `gid`, parent-group membership, discoverable-leader flags and an
   output group of two devices do not by themselves prove native stereo. A
   temporary multiroom group can advertise the same shape. Do not invent a
@@ -104,10 +106,14 @@ The legacy Tauri interface does not expose local confirmation.
 6. With a locally confirmed pair selected, disconnect one member and wait
    until the retained pair is unavailable. Use Forget on that card or Forget
    local pairs in settings; the retained row and selection should disappear
-   even if the engine's discovery snapshot is unchanged. Check that selecting
+   even if the engine's discovery snapshot is unchanged or its next read fails.
+   The master volume slider and its mute shortcut must both be disabled when
+   a retained pair is unavailable or playback awaits Resume. Check that selecting
    a native pair uses a live HomePod AirPlay 2 route, not a secondary service
    that merely inherited its pair ID.
 7. Verify standby/resume and Stop when discovery changes during playback.
+   A queued Resume must not resume a replacement session that has since
+   entered standby.
 8. Verify mouse-wheel scrolling over empty areas, speaker cards and buttons,
    high-resolution wheels and open group-selection dropdowns. Repeated
    unchanged discovery notifications should not recreate the list or interrupt

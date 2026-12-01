@@ -99,7 +99,9 @@ public sealed partial class MainWindow
         var muteName = Volume.Value == 0 ? L("Restaurar volumen", "Restore volume") : L("Silenciar altavoz", "Mute speaker");
         Automation.SetName(MuteReceiver, muteName);
         ToolTipService.SetToolTip(MuteReceiver, muteName);
-        MuteReceiver.IsEnabled = !busy && output is not null;
+        // The mute shortcut changes the same master slider. It must not
+        // bypass its unavailable-pair, recovery or standby restrictions.
+        MuteReceiver.IsEnabled = Volume.IsEnabled && output is not null;
         GroupHint.Visibility = playing ? Visibility.Collapsed : Visibility.Visible;
         GroupHint.Text = GroupFirst.Items.Count < 2 ? L("Necesitas dos HomePods disponibles.", "Two available HomePods are required.")
             : L("Elige dos HomePods distintos. Si uno falla, se detiene el grupo.", "Choose two different HomePods. If one fails, the group stops.");
@@ -208,6 +210,7 @@ public sealed partial class MainWindow
 
     private void OnMuteReceiver(object sender, RoutedEventArgs args)
     {
+        if (!MuteReceiver.IsEnabled || !Volume.IsEnabled) return;
         if (Volume.Value == 0) Volume.Value = previousVolume;
         else { previousVolume = Volume.Value; Volume.Value = 0; }
     }
