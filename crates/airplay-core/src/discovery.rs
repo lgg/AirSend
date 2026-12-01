@@ -212,6 +212,10 @@ impl Device {
         if let Some(version) = txt.get("vs").cloned() {
             txt.entry("srcvers".into()).or_insert(version);
         }
+        // The vendored parser expects this particular mixed-case key.
+        if let Some(serial) = txt.get("serialnumber").cloned() {
+            txt.insert("serialNumber".into(),serial);
+        }
         let mut advertised = ap2rs_discovery::TxtRecordParser::parse_airplay_txt(
             &descriptor.name,
             &txt,
@@ -328,6 +332,19 @@ pub fn normalize_hardware_id(id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::normalize_hardware_id;
+
+    #[test]
+    fn normalized_txt_preserves_vendor_serial_number_metadata() {
+        let ip="192.0.2.10".parse().unwrap();
+        let d=super::Device::from_txt("speaker._airplay._tcp.local.".into(),
+            "Example".into(),"speaker.local.".into(),vec![ip],7000,
+            std::collections::HashMap::from([
+                ("deviceid".into(),"02:00:00:00:00:01".into()),
+                ("serialNumber".into(),"EXAMPLE123".into()),
+            ]));
+        let parsed=d.descriptor(ip,&[]).unwrap().into_ap2_device().unwrap();
+        assert_eq!(parsed.serial_number.as_deref(),Some("EXAMPLE123"));
+    }
 
     #[test]
     fn normalizes_stereo_identity_and_txt_keys() {

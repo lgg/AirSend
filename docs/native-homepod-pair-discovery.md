@@ -74,7 +74,8 @@ pair is retained but unavailable during missing or expired observations,
 rather than being silently replaced by a single receiver. Idle master-volume
 changes are persisted atomically for both physical receivers and the pair;
 active group volume persistence uses the original binding, not a possibly
-reassigned IP address.
+reassigned IP address. Idle volume and pair-selection writes also verify
+both expected physical identities before changing stored preferences.
 The native UI remembers the last explicitly selected stereo pair using its
 pair ID and both physical member IDs. At startup it restores selection only
 when a complete matching card is found in the initial discovery window;

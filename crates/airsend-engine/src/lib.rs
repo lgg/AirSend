@@ -1842,7 +1842,7 @@ pub fn get_receiver_preferences(
 }
 /// Persist an idle pair's master volume under both physical members and its group.
 pub(crate) async fn save_idle_pair_volume(app: AppHandle, ids: Vec<String>,
-    pair_id: String, volume: f32) -> Result<(),String>
+    pair_id: String, expected_members: Vec<String>, volume: f32) -> Result<(),String>
 {
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err("invalid_volume".into());
@@ -1853,7 +1853,7 @@ pub(crate) async fn save_idle_pair_volume(app: AppHandle, ids: Vec<String>,
         return Err("receiver_in_use".into());
     }
     let selection = group_selection(&app,&ids,true)?;
-    if selection.pair_id.as_deref() != Some(pair_id.as_str()) {
+    if selection.pair_id.as_deref() != Some(pair_id.as_str()) || selection.identities != expected_members {
         return Err("stereo_candidate_changed".into());
     }
     let _settings = RECEIVER_SETTINGS_LOCK.lock().map_err(|e| e.to_string())?;
@@ -1932,10 +1932,11 @@ pub(crate) fn get_last_stereo_pair(app: &AppHandle) -> Result<Option<LastStereoP
         .transpose().map_err(|e| e.to_string())
 }
 
-pub(crate) async fn save_last_stereo_pair(app: &AppHandle, device_ids: Vec<String>, pair_id: String) -> Result<(),String> {
+pub(crate) async fn save_last_stereo_pair(app: &AppHandle, device_ids: Vec<String>, pair_id: String,
+    expected_members: Vec<String>) -> Result<(),String> {
     let _operation=app.streaming().operation.lock().await;
     let selection=group_selection(app,&device_ids,true)?;
-    if selection.pair_id.as_deref()!=Some(pair_id.as_str()) {
+    if selection.pair_id.as_deref()!=Some(pair_id.as_str()) || selection.identities != expected_members {
         return Err("stereo_candidate_changed".into());
     }
     persist_last_stereo_pair(app,LastStereoPair {pair_id,member_ids:selection.identities})
@@ -2879,11 +2880,13 @@ mod group_binding_tests {
             let mut cache=app.discovery().cache.lock().unwrap();
             for d in [a,b] { cache.insert(d.id.clone(),d); }
         }
-        save_idle_pair_volume(app.clone(),ids.clone(),PAIR.into(),0.42).await.unwrap();
+        save_idle_pair_volume(app.clone(),ids.clone(),PAIR.into(),receivers.to_vec(),0.42).await.unwrap();
+        assert!(save_idle_pair_volume(app.clone(),ids.clone(),PAIR.into(),
+            vec![receivers[0].clone(),"hardware:020000000003".into()],0.8).await.is_err());
+        assert!(save_idle_pair_volume(app.clone(),ids,OTHER.into(),receivers.to_vec(),0.8).await.is_err());
         for id in receivers.into_iter().chain(std::iter::once(format!("stereo:{PAIR}"))) {
             assert_eq!(get_receiver_preferences(app.clone(),id).unwrap().volume,0.42);
         }
-        assert!(save_idle_pair_volume(app.clone(),ids,OTHER.into(),0.8).await.is_err());
         assert_eq!(get_receiver_preferences(app.clone(),format!("stereo:{PAIR}")).unwrap().volume,0.42);
     }
     #[tokio::test]
@@ -2899,16 +2902,18 @@ mod group_binding_tests {
             for d in [a,b] { cache.insert(d.id.clone(),d); }
         }
         save_last_device(app.clone(),"192.0.2.3".into(),7000,"Example".into()).unwrap();
-        save_last_stereo_pair(&app,ids.clone(),PAIR.into()).await.unwrap();
+        save_last_stereo_pair(&app,ids.clone(),PAIR.into(),receivers.clone()).await.unwrap();
         assert!(get_last_device(app.clone()).unwrap().is_none());
         let saved=get_last_stereo_pair(&app).unwrap().unwrap();
         assert_eq!(saved.pair_id,PAIR);
         assert_eq!(saved.member_ids,receivers);
-        assert!(save_last_stereo_pair(&app,ids.clone(),OTHER.into()).await.is_err());
+        assert!(save_last_stereo_pair(&app,ids.clone(),PAIR.into(),
+            vec![receivers[0].clone(),"hardware:020000000003".into()]).await.is_err());
+        assert!(save_last_stereo_pair(&app,ids.clone(),OTHER.into(),receivers.clone()).await.is_err());
         assert_eq!(get_last_stereo_pair(&app).unwrap().unwrap().pair_id,PAIR);
         save_last_device(app.clone(),"192.0.2.3".into(),7000,"Example".into()).unwrap();
         assert!(get_last_stereo_pair(&app).unwrap().is_none());
-        save_last_stereo_pair(&app,ids,PAIR.into()).await.unwrap();
+        save_last_stereo_pair(&app,ids,PAIR.into(),receivers).await.unwrap();
         clear_last_device(app.clone()).unwrap();
         assert!(get_last_stereo_pair(&app).unwrap().is_none());
         assert!(get_last_device(app).unwrap().is_none());

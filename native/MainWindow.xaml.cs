@@ -124,6 +124,7 @@ public sealed partial class MainWindow : Window
                         command = "save_idle_pair_volume",
                         device_ids = pair.Members.Select(m => GroupRoute(m,pair)!.Id).ToArray(),
                         pair_id = pair.Id["stereo:".Length..],
+                        expected_members = pair.Members.Select(m => m.Id).ToArray(),
                         volume = value
                     });
                     await NativeEngine.Invoke(new { command = "save_volume", volume = value });
@@ -830,10 +831,11 @@ public sealed partial class MainWindow : Window
                 // Release a previous single-receiver RTSP connection before
                 // selecting a two-connection output.
                 await NativeEngine.Invoke(new { command = "disconnect_device" });
+                connectedRoute = null;
                 await NativeEngine.Invoke(new { command = "save_last_stereo_pair",
                     pair_id = receiver.Id["stereo:".Length..],
+                    expected_members = receiver.Members.Select(m => m.Id).ToArray(),
                     device_ids = receiver.Members.Select(m => GroupRoute(m,receiver)!.Id).ToArray() });
-                connectedRoute = null;
             }
             if (cancelRequested) return;
             output = receiver;
