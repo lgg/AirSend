@@ -1052,15 +1052,21 @@ pub(crate) async fn start_group_streaming_checked(
     }
     let local = local_expected || initial.as_ref().and_then(|s| s.pair_id.as_deref())
         .is_some_and(|id| id.starts_with("local:"));
-    let mut token = state.control.begin();
-    let generation = token.generation;
+    // A monitor can publish standby while this request waits. Do not
+    // invalidate its generation before checking the pending resume under
+    // the same operation lock. A concurrent Stop must also win.
+    let previous_generation = state.control.current();
     let _operation = state.operation.lock().await;
-    if state.control.current() != generation {
+    if state.control.current() != previous_generation {
         return Err("session_cancelled".into());
     }
-    // Standby may have appeared while waiting for the operation lock.
     if state.standby.lock().unwrap().is_some() {
         return Err("resume_required".into());
+    }
+    let mut token = state.control.begin();
+    let generation = token.generation;
+    if state.control.current() != generation {
+        return Err("session_cancelled".into());
     }
     // Before playing a locally confirmed pair, recheck /info under the same
     // operation lock used by streaming. Never substitute a different receiver.
@@ -2068,13 +2074,17 @@ pub async fn confirm_latency(
         return Err(format!("latency_cooldown:{}", remaining.as_millis()));
     }
 
-    let previous = state
-        .inner
-        .lock()
-        .await
-        .as_ref()
-        .map(|s| s.latency_ms)
-        .unwrap_or(get_latency(app.clone())?.unwrap_or(cap_core::streaming::DEFAULT_LATENCY_MS));
+    let active_latency = state.inner.lock().await.as_ref().map(|s| s.latency_ms);
+    let previous = match active_latency {
+        Some(value) => value,
+        None => match get_latency(app.clone()) {
+            Ok(value) => value.unwrap_or(cap_core::streaming::DEFAULT_LATENCY_MS),
+            Err(error) => {
+                monitor_active(&app,state,generation).await;
+                return Err(error);
+            }
+        },
+    };
     if previous == latency_ms {
         monitor_active(&app, &state, generation).await;
         return Ok(false);
@@ -2113,7 +2123,16 @@ pub async fn confirm_latency(
         drop(stream);
         match tokio::select! { biased; _ = token.cancelled() => Err("session_cancelled".into()), result = restart_targets(app.clone(), &targets, latency_ms, generation, group_mode, group_binding.as_ref()) => result }
         {
-            Ok(replacement) => *slot = Some(replacement),
+            Ok(mut replacement) => {
+                if state.control.current() != generation {
+                    drop(slot);
+                    replacement.shutdown();
+                    replacement.stop_outputs().await;
+                    let _ = save_latency(&app,previous);
+                    return Err("session_cancelled".into());
+                }
+                *slot = Some(replacement);
+            }
             Err(error) => {
                 let _ = save_latency(&app, previous);
                 if token.generation != state.control.current() {
@@ -2141,7 +2160,13 @@ pub async fn confirm_latency(
                     group_mode,
                     group_binding.as_ref(),
                 ) => result };
-                if let Ok(restored) = restored {
+                if let Ok(mut restored) = restored {
+                    if state.control.current() != generation {
+                        drop(slot);
+                        restored.shutdown();
+                        restored.stop_outputs().await;
+                        return Err("session_cancelled".into());
+                    }
                     *slot = Some(restored);
                 }
                 drop(slot);
@@ -2151,7 +2176,11 @@ pub async fn confirm_latency(
         }
         true
     } else {
-        save_latency(&app, latency_ms)?;
+        if let Err(error) = save_latency(&app,latency_ms) {
+            drop(slot);
+            monitor_active(&app,state,generation).await;
+            return Err(error);
+        }
         false
     };
 
@@ -2165,6 +2194,41 @@ pub async fn confirm_latency(
 mod standby_session_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn group_start_waiting_for_standby_does_not_invalidate_resume() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let state=app.streaming();
+        let generation=state.control.begin().generation;
+        let operation=state.operation.lock().await;
+        let other=app.clone();
+        let task=tokio::spawn(async move {
+            start_group_streaming_checked(other.clone(),vec!["a".into(),"b".into()],true,3000,
+                other.streaming(),Some("local:example".into())).await
+        });
+        tokio::task::yield_now().await;
+        *state.standby.lock().unwrap()=Some(PendingResume {
+            generation,targets:Vec::new(),latency_ms:3000,group_mode:true,group_binding:None
+        });
+        emit_session(&app,generation,"standby");
+        drop(operation);
+        let result=task.await.unwrap();
+        assert!(matches!(result,Err(error) if error=="resume_required"));
+        assert_eq!(state.control.current(),generation);
+        assert_eq!(state.standby.lock().unwrap().as_ref().unwrap().generation,generation);
+    }
+    #[tokio::test]
+    async fn old_phase_cannot_overwrite_current_session_state() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let state=app.streaming();
+        let old=state.control.begin().generation;
+        let current=state.control.begin().generation;
+        emit_session(&app,current,"disconnected");
+        emit_session(&app,old,"recovering");
+        assert_eq!(get_session_status(state).await.unwrap()["status"],"disconnected");
+        assert_eq!(*state.phase.lock().unwrap(),(current,"disconnected"));
+    }
     #[tokio::test]
     async fn stop_clears_the_pending_resume_without_starting_a_connection() {
         let directory = tempfile::tempdir().unwrap();
@@ -2195,7 +2259,7 @@ mod standby_session_tests {
 fn emit_session(app: &AppHandle, generation: u64, code: &'static str) {
     let state = app.streaming();
     let mut phase = state.phase.lock().unwrap();
-    if generation < phase.0 {
+    if generation != state.control.current() || generation < phase.0 {
         return;
     }
     *phase = (generation, code);
@@ -2243,11 +2307,9 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
             let manual = state
                 .manual_resume
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let _operation = if manual {
-                Some(state.operation.lock().await)
-            } else {
-                None
-            };
+            // Both native standby and legacy automatic recovery must
+            // serialize taking ownership of the stream with starts/stops.
+            let operation = state.operation.lock().await;
             if state.control.current() != generation {
                 return;
             }
@@ -2282,7 +2344,7 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
             };
             let mut failed = {
                 let mut slot = state.inner.lock().await;
-                if slot.as_ref().is_none_or(|s| {
+                if state.control.current() != generation || slot.as_ref().is_none_or(|s| {
                     s.generation.load(std::sync::atomic::Ordering::SeqCst) != generation
                 }) {
                     return;
@@ -2327,6 +2389,9 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                 }
                 return;
             }
+            // Release the operation lock during retry backoff. Each retry
+            // takes it again and retains it until the replacement is installed.
+            drop(operation);
             // A user-requested replacement/Stop always takes priority over automatic recovery.
             if state.control.current() != generation {
                 return;
@@ -2359,16 +2424,19 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                             tokio::time::sleep(Duration::from_secs(delay)).await;
                             // Serialize recovery with new connection operations, and
                             // check cancellation again after taking the lock.
-                            let _operation = state.operation.lock().await;
+                            let operation = state.operation.lock().await;
                             if state.control.current() != generation { return Err("session_cancelled".into()); }
-                            restart_targets(app.clone(), &targets, latency_ms, generation, group_mode, group_binding.as_ref()).await
+                            let stream = restart_targets(app.clone(), &targets, latency_ms, generation, group_mode, group_binding.as_ref()).await?;
+                            Ok((stream, operation))
                         } => result,
                     };
                     match restored {
-                        Ok(mut stream) => {
+                        Ok((mut stream, _operation)) => {
                             let mut slot = state.inner.lock().await;
                             if state.control.current() != generation {
+                                drop(slot);
                                 stream.shutdown();
+                                stream.stop_outputs().await;
                                 return;
                             }
                             let _ = stream.apply_mute(&app);
@@ -2387,10 +2455,13 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                         }
                     }
                 }
+                if state.control.current() != generation { return; }
                 if state.inner.lock().await.is_some() {
                     continue;
                 }
             }
+            if state.control.current() != generation { return; }
+            emit_session(&app,generation,"disconnected");
             let _ = app.emit(
                 "airplay://error",
                 SessionEvent {

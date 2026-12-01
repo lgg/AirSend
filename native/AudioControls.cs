@@ -394,14 +394,17 @@ public sealed partial class MainWindow
         SetMuteStatus(status.GetProperty("mute_status").GetString());
         SetAppCaptureWaiting(status.TryGetProperty("source_waiting", out var waiting) && waiting.GetBoolean());
         if (failure.ValueKind == JsonValueKind.Object &&
-            failure.GetProperty("generation").GetUInt64() == status.GetProperty("generation").GetUInt64())
+            failure.GetProperty("generation").GetUInt64() == status.GetProperty("generation").GetUInt64()
+            && status.GetProperty("status").GetString() == "disconnected")
         {
+            volumeDelay.Stop();
             active.Clear();
             synchronized = recovering = false;
             pendingResume = null;
             standbyRoutes = null;
             ReceiverVolumes.Children.Clear();
             receiverVolumeSignature = null;
+            RenderReceivers();
             Status.Text = L("Se interrumpió la reproducción: ", "Playback was interrupted: ") + failure.GetProperty("code").GetString();
             return;
         }
@@ -410,6 +413,7 @@ public sealed partial class MainWindow
         {
             if (pendingResume is null)
             {
+                volumeDelay.Stop();
                 pendingResume = phase;
                 standbyRoutes = new(active);
                 active.Clear();
@@ -424,6 +428,7 @@ public sealed partial class MainWindow
         }
         if (phase == "disconnected")
         {
+            volumeDelay.Stop();
             active.Clear();
             synchronized = recovering = false;
             pendingResume = null;

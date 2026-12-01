@@ -53,7 +53,9 @@ Network topology changes invalidate in-flight /info observations.
 The RTSP reader rejects non-200, ambiguous framing, oversized and truncated
 responses. Delayed individual-volume events carry the original session
 generation and physical receiver identity, so a stale slider cannot change
-a replacement group's volume.
+a replacement group's volume. Session generation checks are performed after
+acquiring the operation lock and before replacing a pending resume or a
+recovered stream. Stop cancels queued master-volume changes.
 Local confirmations get a fresh /info check before an idle start, including
 after cached metadata expires. Switching directly from an active session to
 a local pair requires Stop first. The

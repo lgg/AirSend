@@ -107,6 +107,7 @@ public sealed partial class MainWindow : Window
         {
             if (busy) return;
             volumeDelay.Stop();
+            if (quitting || recovering || pendingResume is not null) return;
             await Run(async () =>
             {
                 if (queuedVolumeOutput != output?.Id) return;
@@ -240,6 +241,8 @@ public sealed partial class MainWindow : Window
         Play.Content = canStop ? L("Parar", "Stop") : L("Enviar audio del PC", "Send PC audio");
         Play.Style = (Style)Root.Resources[canStop ? "StopAudioStyle" : "SendAudioStyle"];
         Play.IsEnabled = !busy && (canStop || (output is not null && IsAvailable(output)));
+        Volume.IsEnabled = !busy && !recovering && pendingResume is null
+            && (output is null || active.Count != 0 || IsAvailable(output));
         Resume.Visibility = pendingResume is not null ? Visibility.Visible : Visibility.Collapsed;
         Resume.IsEnabled = !busy;
         Scan.IsEnabled = !busy;
@@ -663,6 +666,7 @@ public sealed partial class MainWindow : Window
     private async Task Stop()
     {
         uiOperationEpoch++;
+        volumeDelay.Stop();
         await NativeEngine.Invoke(new { command = "stop_streaming" });
         await NativeEngine.Invoke(new { command = "disconnect_device" });
         active.Clear();
