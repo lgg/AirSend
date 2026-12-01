@@ -101,8 +101,14 @@ The legacy Tauri interface does not expose local confirmation.
 5. Check single speakers, a missing member, a third grouped receiver, a
    temporary two-device multiroom group, a failed /info request, and the
    Forget action. None should silently create an unconfirmed stereo pair.
-6. Verify standby/resume and Stop when discovery changes during playback.
-7. Verify mouse-wheel scrolling over empty areas, speaker cards and buttons,
+6. With a locally confirmed pair selected, disconnect one member and wait
+   until the retained pair is unavailable. Use Forget on that card or Forget
+   local pairs in settings; the retained row and selection should disappear
+   even if the engine's discovery snapshot is unchanged. Check that selecting
+   a native pair uses a live HomePod AirPlay 2 route, not a secondary service
+   that merely inherited its pair ID.
+7. Verify standby/resume and Stop when discovery changes during playback.
+8. Verify mouse-wheel scrolling over empty areas, speaker cards and buttons,
    high-resolution wheels and open group-selection dropdowns. Repeated
    unchanged discovery notifications should not recreate the list or interrupt
    scrolling. Check a discovery refresh overlapping Connect/Stop and a

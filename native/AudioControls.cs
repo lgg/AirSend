@@ -301,8 +301,10 @@ public sealed partial class MainWindow
 
     private static Device? GroupRoute(Receiver receiver, Receiver? pair) =>
         receiver.Routes.FirstOrDefault(route => route.Available && route.Addresses.Length != 0
-            && (pair is null || (route.IsAirPlay && route.AirPlay2 && route.HardwareId is not null
-                && route.Port != 0 && pair.Id == "stereo:" + route.Pair)));
+            // Match usable_stereo_route in the Rust engine. A secondary
+            // service can inherit the pair ID without identifying as HomePod.
+            && (pair is null || (route.Kind == "homepod" && route.IsAirPlay && route.AirPlay2
+                && route.HardwareId is not null && route.Port != 0 && pair.Id == "stereo:" + route.Pair)));
 
     private static bool IsCompletePair(Receiver receiver)
     {
