@@ -599,18 +599,6 @@ public sealed partial class MainWindow : Window
     private async void OnResume(object sender, RoutedEventArgs args) => await Run(async () =>
     {
         if (pendingResume is null) return;
-        if (output is { Members: not null } pair)
-        {
-            // Start a new group using current route identities rather than resuming
-            // stale endpoints after a topology/IP change.
-            await ReadDevices();
-            var current = receivers.FirstOrDefault(r => r.Id == pair.Id && IsCompletePair(r));
-            if (current is null)
-                throw new InvalidOperationException(L("Pareja estéreo no disponible.", "Stereo pair unavailable."));
-            await Stop();
-            await StartGroup(current.Members!, current);
-            return;
-        }
         try
         {
             await WithCancellation(() => NativeEngine.Invoke(new { command = "resume_streaming" }));
@@ -629,6 +617,7 @@ public sealed partial class MainWindow : Window
         if (cancelRequested) return;
         if (standbyRoutes is not null)
             foreach (var (id, route) in standbyRoutes) active[id] = route;
+        ApplyGroupRoutes(await NativeEngine.Invoke(new { command = "get_session_status" }));
         pendingResume = null;
         standbyRoutes = null;
         Status.Text = "";

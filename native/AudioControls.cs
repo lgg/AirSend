@@ -304,20 +304,22 @@ public sealed partial class MainWindow
             throw new InvalidOperationException(L("Pareja estéreo incompleta.", "Incomplete stereo pair."));
         var routes = members.Select(member => GroupRoute(member, pair)
             ?? throw new InvalidOperationException(L("Receptor no disponible.", "Receiver unavailable."))).ToArray();
-        await WithCancellation(() => NativeEngine.Invoke(new
+        var started = await WithCancellation(() => NativeEngine.Invoke(new
         {
             command = "start_group_streaming",
             device_ids = routes.Select(route => route.Id).ToArray(),
             stereo_pair = pair is not null,
+            expected_pair = pair is null ? null : pair.Id["stereo:".Length..],
             latency_ms = latency
         }));
         if (cancelRequested) return;
         active.Clear();
+        // Engine returns the actual stream endpoints in the requested order.
+        var endpoints = started.EnumerateArray().ToArray();
         for (var index = 0; index < members.Length; index++)
         {
-            var route = routes[index];
-            var address = route.Addresses.FirstOrDefault(a => !a.Contains(':')) ?? route.Addresses.First();
-            active[members[index].Id] = (address, route.Port);
+            var endpoint = endpoints[index];
+            active[members[index].Id] = (endpoint.GetProperty("ip").GetString()!, endpoint.GetProperty("port").GetInt32());
         }
         output = pair ?? members[0];
         connectedRoute = active[members[0].Id];
@@ -402,6 +404,7 @@ public sealed partial class MainWindow
         }
         if (status.GetProperty("status").GetString() == "streaming")
         {
+            ApplyGroupRoutes(status);
             if (recoveringStatusShown) { Status.Text = ""; recoveringStatusShown = false; }
             if (AppWindow.IsVisible && Environment.TickCount64 >= refreshVolumesAt)
             {
@@ -409,6 +412,18 @@ public sealed partial class MainWindow
                 await ReadReceiverVolumes();
             }
         }
+    }
+
+    private void ApplyGroupRoutes(JsonElement status)
+    {
+        if (!status.TryGetProperty("group_routes", out var routes) || routes.ValueKind != JsonValueKind.Array) return;
+        var current = routes.EnumerateArray().ToDictionary(r => r.GetProperty("receiver_id").GetString()!,
+            r => (Ip: r.GetProperty("ip").GetString()!, Port: r.GetProperty("port").GetInt32()));
+        if (current.Count != 2) return;
+        active.Clear();
+        foreach (var (id, route) in current) active[id] = route;
+        connectedRoute = current.Values.First();
+        synchronized = true;
     }
 
     private async Task ReadReceiverVolumes()

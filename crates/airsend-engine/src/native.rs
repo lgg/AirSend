@@ -71,12 +71,13 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
             serialize(crate::start_discovery_stream(app.clone(), app.discovery()).await?)
         }
         "start_group_streaming" => serialize(
-            crate::start_group_streaming(
+            crate::start_group_streaming_checked(
                 app.clone(),
                 argument::<Vec<String>>(&mut request, "device_ids")?,
                 argument::<bool>(&mut request, "stereo_pair")?,
                 argument::<u32>(&mut request, "latency_ms")?,
                 app.streaming(),
+                argument::<Option<String>>(&mut request, "expected_pair")?,
             )
             .await?,
         ),
@@ -235,7 +236,7 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
         "confirm_homepod_pair" => {
             let id: String = argument(&mut request, "id")?;
             let enabled: bool = argument(&mut request, "enabled")?;
-            app.confirm_homepod_pair(id, enabled)?;
+            app.confirm_homepod_pair(id, enabled).await?;
             host.updates.discovery.fetch_add(1, Ordering::Release);
             Ok(Value::Null)
         }

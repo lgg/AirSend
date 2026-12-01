@@ -45,8 +45,10 @@ The group is revalidated against live identities and routes at start.
 Local confirmations get a fresh /info check before an idle start. The
 existing two-receiver synchronized playback path is used. A retained card
 for a disappearing active group permits Stop, not a stale new start.
-Native standby resume resolves current routes instead of replaying an
-old pair endpoint list. Native automatic reconnect policy is unchanged.
+Standby resume, latency renegotiation and transport recovery preserve the
+original physical group binding, resolve current routes and reject changed
+pair identities. The native UI tracks the actual endpoints returned by the
+engine. Native automatic reconnect policy is unchanged.
 The legacy Tauri interface does not expose local confirmation.
 
 ## Manual acceptance checks (not executed by this change)

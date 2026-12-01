@@ -207,6 +207,7 @@ struct ActiveStream {
     channels: u8,
     generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     group_mode: bool,
+    group_binding: Option<GroupBinding>,
     target_order: Vec<String>,
     silence: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -273,6 +274,7 @@ struct PendingResume {
     targets: Vec<(String, u16, String, f32)>,
     latency_ms: u32,
     group_mode: bool,
+    group_binding: Option<GroupBinding>,
 }
 
 fn standby_detector(app: &AppHandle) -> Option<standby::SilenceDetector> {
@@ -633,6 +635,7 @@ async fn prepare_stream(
         channels,
         generation,
         group_mode: false,
+        group_binding: None,
         silence,
         target_order: targets
             .iter()
@@ -781,6 +784,7 @@ async fn prepare_synchronized_stream(
         channels: 2,
         generation,
         group_mode: true,
+        group_binding: None,
         silence,
         target_order: targets
             .iter()
@@ -817,6 +821,80 @@ async fn prepare_synchronized_stream(
     }
     active.diagnostics.lock().unwrap().streaming();
     Ok(active)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupBinding {
+    identities: Vec<String>,
+    pair_id: Option<String>,
+}
+
+impl GroupBinding {
+    /// Resolve physical identities against current, usable AirPlay routes.
+    /// The order is the original transport order, not a channel assignment.
+    fn route_ids(&self, devices: &[Device]) -> Result<Vec<String>, String> {
+        if self.identities.len() != 2 || self.identities[0] == self.identities[1] {
+            return Err("group_requires_two_receivers".into());
+        }
+        let mut routes = Vec::new();
+        for identity in &self.identities {
+            let mut matching: Vec<_> = devices.iter().filter(|d| d.available
+                && d.receiver_id() == *identity && !d.addresses.is_empty()
+                && (self.pair_id.is_none() || (!d.manual && d.kind == cap_core::DeviceKind::HomePod
+                    && d.supports_airplay2 && d.id.to_ascii_lowercase().contains("._airplay._tcp.")
+                    && d.tight_sync_id == self.pair_id))).collect();
+            // The same deterministic preference as the native Speakers UI.
+            matching.sort_by_key(|d| (!d.id.to_ascii_lowercase().contains("._airplay._tcp."), d.id.as_str()));
+            let route = matching.first().ok_or("receiver_unavailable")?;
+            routes.push(route.id.clone());
+        }
+        Ok(routes)
+    }
+
+    fn from_selection(selection: &GroupSelection) -> Self {
+        Self { identities: selection.identities.clone(), pair_id: selection.pair_id.clone() }
+    }
+
+    fn matches(&self, selection: &GroupSelection) -> bool {
+        self.identities == selection.identities && self.pair_id == selection.pair_id
+    }
+
+    /// Retain the actual per-receiver session volumes across reconnection, while
+    /// replacing stale addresses and names with current discovery values.
+    fn current_targets(&self, app: &AppHandle, previous: &[(String,u16,String,f32)])
+        -> Result<Vec<(String,u16,String,f32)>,String>
+    {
+        if previous.len() != self.identities.len() { return Err("group_requires_two_receivers".into()); }
+        let ids = self.route_ids(&app.discovered_devices()?)?;
+        let selection = group_selection(app, &ids, self.pair_id.is_some())?;
+        if !self.matches(&selection) { return Err("stereo_candidate_changed".into()); }
+        let mut targets = selection.targets;
+        for (target, old) in targets.iter_mut().zip(previous) { target.3 = old.3; }
+        Ok(targets)
+    }
+}
+
+/// All group restarts must carry the original physical binding. In particular,
+/// standby, a buffer change and transport recovery must not reuse stale IPs.
+/// The caller serializes the operation; no audio/clock algorithm is changed.
+async fn restart_targets(app: AppHandle, targets: &[(String,u16,String,f32)],
+    latency_ms: u32, generation: u64, group_mode: bool, binding: Option<&GroupBinding>)
+    -> Result<ActiveStream,String>
+{
+    let current;
+    let targets = if group_mode {
+        let binding = binding.ok_or("incomplete_stereo_pair")?;
+        if binding.pair_id.as_deref().is_some_and(|id| id.starts_with("local:")) {
+            if app.refresh_homepod_group_metadata_locked(true).await? {
+                let _ = app.emit("airplay://group-topology-changed", ());
+            }
+        }
+        current = binding.current_targets(&app, targets)?;
+        current.as_slice()
+    } else { targets };
+    let mut stream = prepare_targets(app, targets, latency_ms, generation, group_mode).await?;
+    stream.group_binding = binding.cloned();
+    Ok(stream)
 }
 
 struct GroupSelection {
@@ -898,7 +976,18 @@ pub async fn start_group_streaming(
     if device_ids.len() != 2 || device_ids[0] == device_ids[1] {
         return Err("group_requires_two_receivers".into());
     }
+    start_group_streaming_checked(app, device_ids, stereo_pair, latency_ms, state, None).await
+}
+
+pub(crate) async fn start_group_streaming_checked(
+    app: AppHandle, device_ids: Vec<String>, stereo_pair: bool, latency_ms: u32,
+    state: &StreamingState, expected_pair: Option<String>,
+) -> Result<Vec<StreamingInfo>, String> {
+    cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
     let selection = group_selection(&app, &device_ids, stereo_pair)?;
+    if expected_pair.as_ref().is_some_and(|id| selection.pair_id.as_ref() != Some(id)) {
+        return Err("stereo_candidate_changed".into());
+    }
     let mut token = state.control.begin();
     let generation = token.generation;
     let _operation = state.operation.lock().await;
@@ -932,6 +1021,7 @@ pub async fn start_group_streaming(
         }
     };
     if state.control.current() != generation { return Err("session_cancelled".into()); }
+    let binding = GroupBinding::from_selection(&selection);
     let targets = selection.targets;
     state.standby.lock().unwrap().take();
     emit_session(&app, generation, "preparing");
@@ -943,7 +1033,9 @@ pub async fn start_group_streaming(
             return Err(error);
         }
     };
-    let info = active.outputs.values().map(|o| o.info(44100, 2)).collect();
+    active.group_binding = Some(binding);
+    let info = active.target_order.iter().filter_map(|key| active.outputs.get(key))
+        .map(|o| o.info(44100, 2)).collect();
     let previous = {
         let mut slot = state.inner.lock().await;
         if state.control.current() != generation {
@@ -1576,7 +1668,7 @@ async fn resume_streaming(app: AppHandle) -> Result<(), String> {
     let prepared = tokio::select! {
         biased;
         _ = token.cancelled() => return Err("session_cancelled".into()),
-        result = prepare_targets(app.clone(), &pending.targets, pending.latency_ms, pending.generation, pending.group_mode) => result,
+        result = restart_targets(app.clone(), &pending.targets, pending.latency_ms, pending.generation, pending.group_mode, pending.group_binding.as_ref()) => result,
     };
     let mut active = prepared?;
     let mut slot = state.inner.lock().await;
@@ -1599,7 +1691,12 @@ pub async fn get_session_status(state: &StreamingState) -> Result<serde_json::Va
     let stream = state.inner.lock().await;
     Ok(match stream.as_ref() {
         Some(active) => {
-            serde_json::json!({ "generation": active.generation.load(std::sync::atomic::Ordering::SeqCst), "status": "streaming", "mute_status": active._capture.as_ref().map_or("off", |c| c.mute_status()), "source_waiting": active._capture.as_ref().is_some_and(|c| c.source_waiting()), "group_mode": active.group_mode })
+            let group_routes = active.group_binding.as_ref().map(|binding|
+                binding.identities.iter().zip(&active.target_order)
+                    .filter_map(|(id,key)| active.outputs.get(key).map(|o|
+                        serde_json::json!({"receiver_id":id,"ip":o.ip,"port":o.port})))
+                    .collect::<Vec<_>>());
+            serde_json::json!({ "generation": active.generation.load(std::sync::atomic::Ordering::SeqCst), "status": "streaming", "mute_status": active._capture.as_ref().map_or("off", |c| c.mute_status()), "source_waiting": active._capture.as_ref().is_some_and(|c| c.source_waiting()), "group_mode": active.group_mode, "group_routes": group_routes })
         }
         None => {
             let phase = state.phase.lock().unwrap();
@@ -1840,6 +1937,7 @@ pub async fn confirm_latency(
             .collect::<Vec<_>>();
         let old_latency_ms = stream.latency_ms;
         let group_mode = stream.group_mode;
+        let group_binding = stream.group_binding.clone();
         if let Err(error) = save_latency(&app, latency_ms) {
             *slot = Some(stream);
             return Err(error);
@@ -1849,7 +1947,7 @@ pub async fn confirm_latency(
         stream.shutdown();
         stream.stop_outputs().await;
         drop(stream);
-        match tokio::select! { biased; _ = token.cancelled() => Err("session_cancelled".into()), result = prepare_targets(app.clone(), &targets, latency_ms, generation, group_mode) => result }
+        match tokio::select! { biased; _ = token.cancelled() => Err("session_cancelled".into()), result = restart_targets(app.clone(), &targets, latency_ms, generation, group_mode, group_binding.as_ref()) => result }
         {
             Ok(replacement) => *slot = Some(replacement),
             Err(error) => {
@@ -1866,16 +1964,18 @@ pub async fn confirm_latency(
                         targets,
                         latency_ms: old_latency_ms,
                         group_mode,
+                        group_binding,
                     });
                     emit_session(&app, generation, "resume_required");
                     return Err(error);
                 }
-                let restored = tokio::select! { biased; _ = token.cancelled() => return Err("session_cancelled".into()), result = prepare_targets(
+                let restored = tokio::select! { biased; _ = token.cancelled() => return Err("session_cancelled".into()), result = restart_targets(
                     app.clone(),
                     &targets,
                     old_latency_ms,
                     generation,
                     group_mode,
+                    group_binding.as_ref(),
                 ) => result };
                 if let Ok(restored) = restored {
                     *slot = Some(restored);
@@ -1912,6 +2012,7 @@ mod standby_session_tests {
             targets: Vec::new(),
             latency_ms: 3000,
             group_mode: false,
+            group_binding: None,
         });
         emit_session(&app, generation, "standby");
         assert_eq!(get_session_status(state).await.unwrap()["status"], "standby");
@@ -2032,6 +2133,7 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                 .collect::<Vec<_>>();
             let latency_ms = failed.latency_ms;
             let group_mode = failed.group_mode;
+            let group_binding = failed.group_binding.clone();
             if reason != "idle" {
                 failed.diagnostics.lock().unwrap().record_failure(reason);
             }
@@ -2047,6 +2149,7 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                         targets,
                         latency_ms,
                         group_mode,
+                        group_binding,
                     });
                     emit_session(
                         &app,
@@ -2064,28 +2167,23 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
             if state.control.current() != generation {
                 return;
             }
-            let reconnect = targets.iter().any(|(ip, port, _, _)| {
-                let discovery = app.discovery();
-                let cache = discovery.cache.lock().unwrap();
-                let id = cache
-                    .values()
-                    .find(|d| d.port == *port && d.addresses.iter().any(|a| a.to_string() == *ip))
-                    .map(|d| d.receiver_id())
-                    .unwrap_or_else(|| format!("manual://{ip}:{port}"));
-                let pair_reconnect = group_mode
-                    && cache
-                        .values()
-                        .find(|d| {
-                            d.port == *port && d.addresses.iter().any(|a| a.to_string() == *ip)
-                        })
-                        .and_then(|d| d.tight_sync_id.as_ref())
-                        .is_some_and(|id| {
-                            get_receiver_preferences(app.clone(), format!("stereo:{id}"))
-                                .is_ok_and(|p| p.reconnect)
-                        });
-                pair_reconnect
-                    || get_receiver_preferences(app.clone(), id).is_ok_and(|p| p.reconnect)
-            });
+            let reconnect = if let Some(binding) = &group_binding {
+                // Use the original pair identity, not today's owner of an old IP.
+                binding.pair_id.as_ref().is_some_and(|id|
+                    get_receiver_preferences(app.clone(),format!("stereo:{id}")).is_ok_and(|p| p.reconnect))
+                    || binding.identities.iter().any(|id|
+                        get_receiver_preferences(app.clone(),id.clone()).is_ok_and(|p| p.reconnect))
+            } else {
+                targets.iter().any(|(ip, port, _, _)| {
+                    let discovery = app.discovery();
+                    let cache = discovery.cache.lock().unwrap();
+                    let id = cache.values()
+                        .find(|d| d.port == *port && d.addresses.iter().any(|a| a.to_string() == *ip))
+                        .map(|d| d.receiver_id())
+                        .unwrap_or_else(|| format!("manual://{ip}:{port}"));
+                    get_receiver_preferences(app.clone(), id).is_ok_and(|p| p.reconnect)
+                })
+            };
             if reconnect {
                 let mut token = state.control.subscribe(generation);
                 emit_session(&app, generation, "recovering");
@@ -2095,7 +2193,11 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                         _ = token.cancelled() => return,
                         result = async {
                             tokio::time::sleep(Duration::from_secs(delay)).await;
-                            prepare_targets(app.clone(), &targets, latency_ms, generation, group_mode).await
+                            // Serialize recovery with new connection operations, and
+                            // check cancellation again after taking the lock.
+                            let _operation = state.operation.lock().await;
+                            if state.control.current() != generation { return Err("session_cancelled".into()); }
+                            restart_targets(app.clone(), &targets, latency_ms, generation, group_mode, group_binding.as_ref()).await
                         } => result,
                     };
                     match restored {
@@ -2326,12 +2428,19 @@ impl AppHandle {
         Ok(self.stereo_snapshot()?.0)
     }
 
-    pub fn confirm_homepod_pair(&self, id: String, enabled: bool) -> Result<(), String> {
+    pub async fn confirm_homepod_pair(&self, id: String, enabled: bool) -> Result<(), String> {
+        let _operation = self.streaming().operation.lock().await;
+        if self.streaming().inner.lock().await.is_some() || self.streaming().standby.lock().unwrap().is_some() {
+            return Err("receiver_in_use".into());
+        }
         let key = format!("confirmed_homepod_pair:{id}");
         if !id.starts_with("local:") || id.len() > 128 {
             return Err("invalid_stereo_candidate".into());
         }
         if enabled {
+            if self.refresh_homepod_group_metadata_locked(true).await? {
+                let _ = self.emit("airplay://group-topology-changed", ());
+            }
             // Validate against the same live topology used for playback; do not
             // allow an arbitrary pair supplied by the UI or by stale selection.
             let cache = self.discovery().cache.lock().map_err(|e| e.to_string())?;
