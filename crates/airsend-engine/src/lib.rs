@@ -213,6 +213,12 @@ struct ActiveStream {
 }
 
 impl ActiveStream {
+    fn bound_receiver_id(&self, key: &str) -> Option<String> {
+        let binding = self.group_binding.as_ref()?;
+        let index = self.target_order.iter().position(|k| k == key)?;
+        binding.identities.get(index).cloned()
+    }
+
     fn apply_mute(&self, app: &AppHandle) -> Result<(), String> {
         let options = get_audio_options(app.clone())?;
         if options.mute_local {
@@ -1415,12 +1421,18 @@ pub async fn set_stream_volume(
     }
     let v = volume;
     let mut errors = Vec::new();
-    for output in active.outputs.values_mut() {
+    // Persist group settings under bound physical identities, not reassigned IPs.
+    let bound_ids: HashMap<_,_> = active.outputs.keys().filter_map(|key|
+        active.bound_receiver_id(key).map(|id| (key.clone(),id))).collect();
+    if active.group_mode && bound_ids.len() != active.outputs.len() {
+        return Err("group_requires_two_receivers".into());
+    }
+    for (key,output) in active.outputs.iter_mut() {
         let mut conn = output.connection.lock().await;
         match tokio::time::timeout(Duration::from_secs(3), conn.set_volume(v)).await {
             Ok(Ok(())) => {
                 output.volume = v;
-                let receiver_id = {
+                let receiver_id = bound_ids.get(key).cloned().unwrap_or_else(|| {
                     let discovery = app.discovery();
                     let cache = discovery.cache.lock().unwrap();
                     cache
@@ -1431,7 +1443,7 @@ pub async fn set_stream_volume(
                         })
                         .map(|d| d.receiver_id())
                         .unwrap_or_else(|| format!("manual://{}:{}", output.ip, output.port))
-                };
+                });
                 if let Err(error) = patch_receiver_preferences(
                     app.clone(),
                     receiver_id,
@@ -1740,6 +1752,33 @@ pub fn get_receiver_preferences(
         reconnect: false,
     })
 }
+/// Persist an idle pair's master volume under both physical members and its group.
+pub(crate) async fn save_idle_pair_volume(app: AppHandle, ids: Vec<String>,
+    pair_id: String, volume: f32) -> Result<(),String>
+{
+    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        return Err("invalid_volume".into());
+    }
+    let state = app.streaming();
+    let _operation = state.operation.lock().await;
+    if state.inner.lock().await.is_some() || state.standby.lock().unwrap().is_some() {
+        return Err("receiver_in_use".into());
+    }
+    let selection = group_selection(&app,&ids,true)?;
+    if selection.pair_id.as_deref() != Some(pair_id.as_str()) {
+        return Err("stereo_candidate_changed".into());
+    }
+    let _settings = RECEIVER_SETTINGS_LOCK.lock().map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for id in selection.identities.into_iter().chain(std::iter::once(format!("stereo:{pair_id}"))) {
+        let mut preferences = get_receiver_preferences(app.clone(),id.clone())?;
+        preferences.volume = volume;
+        preferences.validate()?;
+        entries.push((format!("receiver:{id}"),serde_json::to_value(preferences).map_err(|e| e.to_string())?));
+    }
+    app.store().set_many(entries)
+}
+
 pub fn save_receiver_preferences(
     app: AppHandle,
     receiver_id: String,
@@ -2315,10 +2354,13 @@ pub async fn set_receiver_volume(
         return Err("invalid_volume".into());
     }
     let mut slot = state.inner.lock().await;
-    let output = slot
-        .as_mut()
-        .and_then(|s| s.outputs.get_mut(&output_key(&ip, port)))
-        .ok_or("receiver_not_streaming")?;
+    let active = slot.as_mut().ok_or("receiver_not_streaming")?;
+    let key = output_key(&ip,port);
+    let bound = active.bound_receiver_id(&key);
+    if active.group_mode && bound.is_none() {
+        return Err("receiver_not_streaming".into());
+    }
+    let output = active.outputs.get_mut(&key).ok_or("receiver_not_streaming")?;
     tokio::time::timeout(
         Duration::from_secs(3),
         output.connection.lock().await.set_volume(volume),
@@ -2327,7 +2369,7 @@ pub async fn set_receiver_volume(
     .map_err(|_| "volume_timeout")?
     .map_err(|e| e.to_string())?;
     output.volume = volume;
-    let receiver_id = {
+    let receiver_id = bound.unwrap_or_else(|| {
         let discovery = app.discovery();
         let cache = discovery.cache.lock().unwrap();
         cache
@@ -2335,7 +2377,7 @@ pub async fn set_receiver_volume(
             .find(|d| d.port == port && d.addresses.iter().any(|a| a.to_string() == ip))
             .map(|d| d.receiver_id())
             .unwrap_or_else(|| format!("manual://{ip}:{port}"))
-    };
+    });
     patch_receiver_preferences(
         app,
         receiver_id,
@@ -2553,6 +2595,25 @@ mod group_binding_tests {
         }
         assert!(group_selection(&app,&ids,false).is_err());
         assert!(group_selection(&app,&ids,true).is_err());
+    }
+    #[tokio::test]
+    async fn idle_pair_master_volume_updates_both_members_and_group() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let a=route("020000000001","a","192.0.2.1",PAIR);
+        let b=route("020000000002","b","192.0.2.2",PAIR);
+        let ids=vec![a.id.clone(),b.id.clone()];
+        let receivers=[a.receiver_id(),b.receiver_id()];
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            for d in [a,b] { cache.insert(d.id.clone(),d); }
+        }
+        save_idle_pair_volume(app.clone(),ids.clone(),PAIR.into(),0.42).await.unwrap();
+        for id in receivers.into_iter().chain(std::iter::once(format!("stereo:{PAIR}"))) {
+            assert_eq!(get_receiver_preferences(app.clone(),id).unwrap().volume,0.42);
+        }
+        assert!(save_idle_pair_volume(app.clone(),ids,OTHER.into(),0.8).await.is_err());
+        assert_eq!(get_receiver_preferences(app.clone(),format!("stereo:{PAIR}")).unwrap().volume,0.42);
     }
     #[tokio::test]
     async fn forget_all_removes_only_local_pair_confirmations() {

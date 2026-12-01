@@ -195,6 +195,7 @@ public sealed partial class MainWindow
 
     private async Task LoadReceiverSettings(Receiver receiver, bool loadLatency)
     {
+        volumeDelay.Stop();
         var preferences = await GetPreferences(receiver);
         applyingSettings = true;
         try

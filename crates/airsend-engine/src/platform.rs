@@ -104,6 +104,12 @@ impl Settings {
         })
     }
 
+    pub(crate) fn set_many(&self, entries: Vec<(String, Value)>) -> Result<(), String> {
+        self.update(|values| {
+            for (key,value) in entries { values.insert(key,value); }
+        })
+    }
+
     pub(crate) fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
         if prefix.is_empty() { return Err("empty settings prefix".into()); }
         self.update(|values| values.retain(|key, _| !key.starts_with(prefix)))

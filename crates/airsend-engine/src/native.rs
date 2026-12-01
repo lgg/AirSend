@@ -235,6 +235,13 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
             )
             .await?,
         ),
+        "save_idle_pair_volume" => {
+            crate::save_idle_pair_volume(app.clone(),
+                argument(&mut request, "device_ids")?,
+                argument(&mut request, "pair_id")?,
+                argument(&mut request, "volume")?).await?;
+            Ok(Value::Null)
+        }
         "confirm_homepod_pair" => {
             let id: String = argument(&mut request, "id")?;
             let enabled: bool = argument(&mut request, "enabled")?;

@@ -47,6 +47,8 @@ public sealed partial class MainWindow : Window
 
     private readonly DispatcherTimer refresh = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer volumeDelay = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private string? queuedVolumeOutput;
+    private double queuedVolumeValue;
     private readonly Dictionary<string, (string Ip, int Port)> active = new();
     private readonly TrayIcon tray;
     private Receiver? output;
@@ -106,10 +108,26 @@ public sealed partial class MainWindow : Window
             volumeDelay.Stop();
             await Run(async () =>
             {
-                var value = Volume.Value / 100;
-                if (active.Count != 0) await NativeEngine.Invoke(new { command = "set_stream_volume", volume = value });
+                if (queuedVolumeOutput != output?.Id) return;
+                var value = queuedVolumeValue;
+                var selected = output;
+                if (active.Count != 0)
+                    await NativeEngine.Invoke(new { command = "set_stream_volume", volume = value });
+                else if (selected is { Members: not null } pair)
+                {
+                    if (!IsCompletePair(pair))
+                        throw new InvalidOperationException(L("Pareja estéreo no disponible.", "Stereo pair unavailable."));
+                    await NativeEngine.Invoke(new {
+                        command = "save_idle_pair_volume",
+                        device_ids = pair.Members.Select(m => GroupRoute(m,pair)!.Id).ToArray(),
+                        pair_id = pair.Id["stereo:".Length..],
+                        volume = value
+                    });
+                    await NativeEngine.Invoke(new { command = "save_volume", volume = value });
+                    return;
+                }
                 await NativeEngine.Invoke(new { command = "save_volume", volume = value });
-                if (output is not null) await PatchPreferences(output, new { volume = value });
+                if (selected is not null) await PatchPreferences(selected, new { volume = value });
             });
         };
         Root.Loaded += OnLoaded;
@@ -294,6 +312,8 @@ public sealed partial class MainWindow : Window
     private void OnVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs args)
     {
         if (!initialized || applyingSettings) return;
+        queuedVolumeOutput = output?.Id;
+        queuedVolumeValue = Volume.Value / 100;
         UpdateControls();
         volumeDelay.Stop();
         volumeDelay.Start();
@@ -346,12 +366,14 @@ public sealed partial class MainWindow : Window
         if (result.ValueKind == JsonValueKind.Null || quitting) return receivers;
         var revision = result.GetProperty("revision").GetUInt64();
         if (deviceRevision is ulong current && current >= revision) return receivers;
-        deviceRevision = revision;
-        discovered = result.GetProperty("devices").EnumerateArray().Select(ReadDevice).ToArray();
-        stereoCandidates = result.TryGetProperty("stereo_candidates", out var candidates)
+        var nextDevices = result.GetProperty("devices").EnumerateArray().Select(ReadDevice).ToArray();
+        var nextCandidates = result.TryGetProperty("stereo_candidates", out var candidates)
             ? candidates.EnumerateArray().Select(c => new StereoCandidate(c.GetProperty("id").GetString()!,
                 c.GetProperty("member_ids").EnumerateArray().Select(m => m.GetString()!).ToArray())).ToArray()
             : Array.Empty<StereoCandidate>();
+        discovered = nextDevices;
+        stereoCandidates = nextCandidates;
+        deviceRevision = revision;
         RenderReceivers();
         return receivers;
     }
@@ -374,7 +396,7 @@ public sealed partial class MainWindow : Window
                          .GroupBy(r => r.Routes.First(d => d.Kind == "homepod" && d.Pair is not null).Pair!))
             {
                 var members = group.OrderByDescending(r => r.Routes.Any(d => d.Leader)).ThenBy(r => r.Id).ToArray();
-                if (members.Length > 2) continue;
+                if (members.Length != 2) continue;
                 var name = members.SelectMany(r => r.Routes).FirstOrDefault(d => d.GroupName is not null)?.GroupName
                     ?? string.Join(" + ", members.Select(r => r.Name));
                 // An existing single-speaker selection must stay visible until
@@ -396,13 +418,28 @@ public sealed partial class MainWindow : Window
             }
         }
         // Keep the active group stoppable if discovery changes during a session.
-        if (output is { Members: not null } currentPair && (active.Count != 0 || recovering || pendingResume is not null)
-            && !list.Any(r => r.Id == currentPair.Id))
-            list.Add(currentPair with { Retained = true });
-        else if (output is { Members: not null } idlePair && active.Count == 0 && !recovering && pendingResume is null)
+        if (output is { Members: not null } currentPair && (active.Count != 0 || recovering || pendingResume is not null))
         {
-            output = list.FirstOrDefault(r => r.Id == idlePair.Id && !r.Candidate);
-            if (output is null) connectedRoute = null;
+            if (synchronized)
+                list.RemoveAll(r => r.Members is null && currentPair.Members.Any(m => m.Id == r.Id));
+            if (!list.Any(r => r.Id == currentPair.Id))
+                list.Add(currentPair with { Retained = true });
+        }
+        else if (output is { Members: not null } idlePair)
+        {
+            var refreshed = list.FirstOrDefault(r => r.Id == idlePair.Id && !r.Candidate);
+            if (refreshed is not null) output = refreshed;
+            else if (StereoPairs.IsOn == true && idlePair.Id.StartsWith("stereo:local:", StringComparison.Ordinal))
+            {
+                output = idlePair with { Retained = true };
+                list.Add(output);
+                connectedRoute = null;
+            }
+            else
+            {
+                output = null;
+                connectedRoute = null;
+            }
         }
         receivers = list.ToArray();
         RenderReceiverRows();
@@ -674,6 +711,7 @@ public sealed partial class MainWindow : Window
                     output = null;
                     connectedRoute = null;
                     await NativeEngine.Invoke(new { command = "clear_last_device" });
+                    RenderReceivers();
                 }
             }
             return;
@@ -728,6 +766,7 @@ public sealed partial class MainWindow : Window
         if (sender is not Button { Tag: Receiver receiver } || active.Count != 0 || recovering || pendingResume is not null) return;
         if (!await Ask(L("¿Olvidar la confirmación local?", "Forget the local Home pair confirmation?"))) return;
         await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["stereo:".Length..], enabled = false });
+        if (output?.Id == receiver.Id) { output = null; connectedRoute = null; }
         await ReadDevices();
     });
 
@@ -737,6 +776,8 @@ public sealed partial class MainWindow : Window
         if (!await Ask(L("¿Olvidar todas las parejas confirmadas localmente? No cambia Casa.",
             "Forget all locally confirmed pairs? Apple Home will not change."))) return;
         await NativeEngine.Invoke(new { command = "forget_all_homepod_pairs" });
+        if (output?.Id.StartsWith("stereo:local:", StringComparison.Ordinal) == true)
+        { output = null; connectedRoute = null; }
         await ReadDevices();
     });
 

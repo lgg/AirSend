@@ -52,7 +52,12 @@ for a disappearing active group permits Stop, not a stale new start.
 Standby resume, latency renegotiation and transport recovery preserve the
 original physical group binding, resolve current routes and reject changed
 pair identities. The native UI tracks the actual endpoints returned by the
-engine. Native automatic reconnect policy is unchanged.
+engine. Native automatic reconnect policy is unchanged. The selected local
+pair is retained but unavailable during missing or expired observations,
+rather than being silently replaced by a single receiver. Idle master-volume
+changes are persisted atomically for both physical receivers and the pair;
+active group volume persistence uses the original binding, not a possibly
+reassigned IP address.
 The legacy Tauri interface does not expose local confirmation.
 
 ## Manual acceptance checks (not executed by this change)
