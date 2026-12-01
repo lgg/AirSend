@@ -51,7 +51,10 @@ periodic /info polling for group candidates is skipped. An ordinary stream
 start or Stop invalidates an in-flight optional background probe so that a
 slow HomePod does not hold the streaming-operation lock until its timeout.
 Optional probes also skip pending standby/resume sessions. Forced validation
-before local pair playback and resume remains unchanged. Confirming a pair
+before local pair playback and resume remains unchanged. When an explicit
+TSID was only observed through /info and the cached observation has expired,
+a restart can refresh the observations and retry the exact original binding.
+A changed TSID or different physical member is still rejected. Confirming a pair
 does not start playback; select the new card and use the existing Send action.
 An active or selected individual remains visible until explicitly switched.
 The group is revalidated against live identities and routes at start.

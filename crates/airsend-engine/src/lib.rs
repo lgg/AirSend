@@ -916,6 +916,26 @@ impl GroupBinding {
         for (target, old) in targets.iter_mut().zip(previous) { target.3 = old.3; }
         Ok(targets)
     }
+
+    /// Direct-only explicit TSIDs can expire while streaming or on standby,
+    /// when optional probes are disabled. Re-observe before rejecting that
+    /// binding; never replace the original pair ID or physical identities.
+    async fn refreshed_targets(&self, app: &AppHandle, previous: &[(String,u16,String,f32)])
+        -> Result<Vec<(String,u16,String,f32)>,String>
+    {
+        let local = self.pair_id.as_deref().is_some_and(|id| id.starts_with("local:"));
+        if !local {
+            match self.current_targets(app, previous) {
+                Ok(targets) => return Ok(targets),
+                Err(error) if self.pair_id.is_none() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if app.refresh_homepod_group_metadata_locked(true).await? {
+            let _ = app.emit("airplay://group-topology-changed", ());
+        }
+        self.current_targets(app, previous)
+    }
 }
 
 /// All group restarts must carry the original physical binding. In particular,
@@ -928,12 +948,7 @@ async fn restart_targets(app: AppHandle, targets: &[(String,u16,String,f32)],
     let current;
     let targets = if group_mode {
         let binding = binding.ok_or("incomplete_stereo_pair")?;
-        if binding.pair_id.as_deref().is_some_and(|id| id.starts_with("local:")) {
-            if app.refresh_homepod_group_metadata_locked(true).await? {
-                let _ = app.emit("airplay://group-topology-changed", ());
-            }
-        }
-        current = binding.current_targets(&app, targets)?;
+        current = binding.refreshed_targets(&app, targets).await?;
         current.as_slice()
     } else { targets };
     let mut stream = if group_mode {
@@ -2940,6 +2955,65 @@ mod group_binding_tests {
         assert!(app.discovery().group_info.lock().unwrap().is_empty());
         assert_eq!(get_session_status(state).await.unwrap()["status"], "standby");
         assert_eq!(state.control.current(), generation);
+    }
+
+    #[tokio::test]
+    async fn restart_refreshes_direct_only_explicit_pair_and_rejects_changed_tsid() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Synthetic DNS-SD TXT blobs inside XML plists; no physical identifiers
+        // or additional test dependencies are required.
+        const FIRST: &str = "FWRldmljZWlkPTAyMDAwMDAwMDAwMRdtb2RlbD1BdWRpb0FjY2Vzc29yeTUsMSl0c2lkPTExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMQ==";
+        const SECOND: &str = "FWRldmljZWlkPTAyMDAwMDAwMDAwMhdtb2RlbD1BdWRpb0FjY2Vzc29yeTUsMSl0c2lkPTExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMQ==";
+        const CHANGED: &str = "FWRldmljZWlkPTAyMDAwMDAwMDAwMhdtb2RlbD1BdWRpb0FjY2Vzc29yeTUsMSl0c2lkPTIyMjIyMjIyLTIyMjItNDIyMi04MjIyLTIyMjIyMjIyMjIyMg==";
+        for (second_txt, accepted) in [(SECOND, true), (CHANGED, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+            let mut servers = Vec::new();
+            let mut previous = Vec::new();
+            let mut identities = Vec::new();
+            for (mac, service, txt, volume) in [
+                ("020000000001", "a", FIRST, 0.3),
+                ("020000000002", "b", second_txt, 0.6),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut device = route(mac, service, "127.0.0.1", PAIR);
+                device.port = listener.local_addr().unwrap().port();
+                // The raw announcement no longer contains a TSID; only a
+                // fresh direct observation can restore the original binding.
+                device.tight_sync_id = None;
+                device.txt.remove("tsid");
+                previous.push(("127.0.0.1".into(), device.port, service.into(), volume));
+                identities.push(device.receiver_id());
+                app.discovery().cache.lock().unwrap().insert(device.id.clone(), device);
+                servers.push(tokio::spawn(async move {
+                    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                    let mut request = Vec::new();
+                    loop {
+                        request.push(socket.read_u8().await.unwrap());
+                        if request.ends_with(b"\r\n\r\n") { break; }
+                        assert!(request.len() < 2048);
+                    }
+                    assert!(request.starts_with(b"GET /info "));
+                    let body = format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>txtAirPlay</key><data>{txt}</data></dict></plist>"#);
+                    let response = format!("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }));
+            }
+            let binding = GroupBinding { identities, pair_id: Some(PAIR.into()) };
+            assert!(binding.current_targets(&app, &previous).is_err());
+            let _operation = app.streaming().operation.lock().await;
+            let result = binding.refreshed_targets(&app, &previous).await;
+            for server in servers { server.await.unwrap(); }
+            if accepted {
+                let targets = result.unwrap();
+                assert_eq!(targets[0].1, previous[0].1);
+                assert_eq!(targets[1].1, previous[1].1);
+                assert_eq!(targets[0].3, 0.3);
+                assert_eq!(targets[1].3, 0.6);
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[test]
