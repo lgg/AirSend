@@ -37,6 +37,10 @@ on both connections; HomePod owns its channel configuration.
 
 ## Playback
 
+The grouping toggle is saved locally and defaults to enabled. While disabled,
+periodic /info polling for group candidates is skipped. Confirming a pair
+does not start playback; select the new card and use the existing Send action.
+An active or selected individual remains visible until explicitly switched.
 The group is revalidated against live identities and routes at start.
 Local confirmations get a fresh /info check before an idle start. The
 existing two-receiver synchronized playback path is used. A retained card

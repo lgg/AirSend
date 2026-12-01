@@ -833,6 +833,9 @@ impl GroupSelection {
 }
 
 fn group_selection(app: &AppHandle, device_ids: &[String], stereo_pair: bool) -> Result<GroupSelection,String> {
+    if device_ids.len() != 2 || device_ids[0] == device_ids[1] {
+        return Err("group_requires_two_receivers".into());
+    }
     let (targets, identities, pair_id) = {
         let discovery = app.discovery();
         let cache = discovery.cache.lock().map_err(|e| e.to_string())?;

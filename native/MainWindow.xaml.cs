@@ -219,7 +219,7 @@ public sealed partial class MainWindow : Window
         tray.CanStop = canStop && !busy;
         Play.Content = canStop ? L("Parar", "Stop") : L("Enviar audio del PC", "Send PC audio");
         Play.Style = (Style)Root.Resources[canStop ? "StopAudioStyle" : "SendAudioStyle"];
-        Play.IsEnabled = !busy && (output is not null || canStop);
+        Play.IsEnabled = !busy && (canStop || (output is not null && IsAvailable(output)));
         Resume.Visibility = pendingResume is not null ? Visibility.Visible : Visibility.Collapsed;
         Resume.IsEnabled = !busy;
         Scan.IsEnabled = !busy;
@@ -377,7 +377,11 @@ public sealed partial class MainWindow : Window
                 if (members.Length > 2) continue;
                 var name = members.SelectMany(r => r.Routes).FirstOrDefault(d => d.GroupName is not null)?.GroupName
                     ?? string.Join(" + ", members.Select(r => r.Name));
-                list.RemoveAll(r => members.Contains(r));
+                // An existing single-speaker selection must stay visible until
+                // the user switches to the pair; discovery must not silently
+                // change an active connection or hide its Disconnect action.
+                list.RemoveAll(r => members.Contains(r)
+                    && (synchronized || (!active.ContainsKey(r.Id) && output?.Id != r.Id)));
                 list.Add(new Receiver("stereo:" + group.Key, name, members.Select(r => r.Routes[0]).ToArray(), members));
             }
             foreach (var candidate in stereoCandidates)
@@ -654,6 +658,15 @@ public sealed partial class MainWindow : Window
             if (!await Ask(L($"¿Es {receiver.Name} una pareja estéreo ya configurada y comprobada en Casa?",
                 $"Is {receiver.Name} an existing, verified stereo pair in Apple Home?"))) return;
             await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["candidate:".Length..], enabled = true });
+            // Do not leave the previous individual selected and accidentally
+            // send only one channel after the pair has been confirmed.
+            if (output is not null && receiver.Members?.Any(m => m.Id == output.Id) == true)
+            {
+                await NativeEngine.Invoke(new { command = "disconnect_device" });
+                await NativeEngine.Invoke(new { command = "clear_last_device" });
+                output = null;
+                connectedRoute = null;
+            }
             await ReadDevices();
             return;
         }
@@ -692,15 +705,25 @@ public sealed partial class MainWindow : Window
             output = null;
             connectedRoute = null;
             await NativeEngine.Invoke(new { command = "clear_last_device" });
+            RenderReceivers();
         }
         else if (active.Count == 0)
         {
             if (receiver.Members is not null && !IsCompletePair(receiver)) throw new InvalidOperationException(L("Pareja estéreo incompleta.", "Incomplete stereo pair."));
-            connectedRoute = receiver.Members is null
-                ? await WithCancellation(() => TryRoutes(receiver, "connect_device", null)) : null;
+            if (receiver.Members is null)
+                connectedRoute = await WithCancellation(() => TryRoutes(receiver, "connect_device", null));
+            else
+            {
+                // Release a previous single-receiver RTSP connection before
+                // selecting a two-connection output.
+                await NativeEngine.Invoke(new { command = "disconnect_device" });
+                await NativeEngine.Invoke(new { command = "clear_last_device" });
+                connectedRoute = null;
+            }
             if (cancelRequested) return;
             output = receiver;
             await LoadReceiverSettings(receiver, true);
+            RenderReceivers();
         }
         else if (Multiple.IsOn == true) await Stream(receiver, "add_streaming");
         else if (await Ask(L($"¿Cambiar la reproducción a {receiver.Name}?", $"Switch playback to {receiver.Name}?")))

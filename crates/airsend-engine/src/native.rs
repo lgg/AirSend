@@ -241,7 +241,9 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
         }
         "devices" => {
             let since: Option<u64> = argument(&mut request, "since")?;
-            if app.refresh_homepod_group_metadata().await? {
+            if app.store().get("stereo_pairs_visible").and_then(|v| v.as_bool()).unwrap_or(true)
+                && app.refresh_homepod_group_metadata().await?
+            {
                 host.updates.discovery.fetch_add(1, Ordering::Release);
             }
             let revision = host.updates.discovery.load(Ordering::Acquire);
