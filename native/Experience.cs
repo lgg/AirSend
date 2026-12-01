@@ -275,12 +275,13 @@ public sealed partial class MainWindow
         await RefreshDiagnostics();
     });
 
-    private async Task RefreshDiagnostics()
+    private async Task RefreshDiagnostics(ulong? backgroundEpoch = null)
     {
         var showing = DiagnosticsView.Visibility == Visibility.Visible;
         if ((!showing && active.Count == 0) || Environment.TickCount64 < nextDiagnostics) return;
         nextDiagnostics = Environment.TickCount64 + 3000;
         var data = await NativeEngine.Invoke(new { command = "export_audio_diagnostics" });
+        if (quitting || (backgroundEpoch is ulong epoch && (busy || epoch != uiOperationEpoch))) return;
         using var document = JsonDocument.Parse(data.GetString()!);
         var snapshot = document.RootElement.Clone();
         diagnosticsSnapshot = snapshot;

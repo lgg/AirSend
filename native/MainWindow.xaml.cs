@@ -369,18 +369,24 @@ public sealed partial class MainWindow : Window
         if (busy || quitting || (!AppWindow.IsVisible && active.Count == 0 && !recovering && pendingResume is null)) return;
         refresh.Stop();
         refreshing = true;
+        var epoch = uiOperationEpoch;
         try
         {
             if (active.Count != 0 || recovering || pendingResume is not null)
                 await ReadSession();
-            if (AppWindow.IsVisible) UpdateControls();
-            if (!busy && AppWindow.IsVisible)
+            if (busy || quitting || epoch != uiOperationEpoch) return;
+            if (AppWindow.IsVisible)
             {
-                await ReadDevices();
-                await RefreshDiagnostics();
+                UpdateControls();
+                await ReadDevices(epoch);
+                if (busy || quitting || epoch != uiOperationEpoch) return;
+                await RefreshDiagnostics(epoch);
             }
         }
-        catch (Exception error) { Status.Text = error.Message; }
+        catch (Exception error)
+        {
+            if (!busy && !quitting && epoch == uiOperationEpoch) Status.Text = error.Message;
+        }
         finally
         {
             refreshing = false;
@@ -388,10 +394,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task<Receiver[]> ReadDevices()
+    private async Task<Receiver[]> ReadDevices(ulong? backgroundEpoch = null)
     {
         var result = await NativeEngine.Invoke(new { command = "devices", since = deviceRevision });
-        if (result.ValueKind == JsonValueKind.Null || quitting) return receivers;
+        // Do not mutate selection or acknowledge a revision from a background
+        // poll that crossed a user operation. Explicit reads inside Run still
+        // apply their own results; the next poll can request the skipped revision.
+        if (result.ValueKind == JsonValueKind.Null || quitting
+            || (backgroundEpoch is ulong epoch && (busy || epoch != uiOperationEpoch))) return receivers;
         var revision = result.GetProperty("revision").GetUInt64();
         if (deviceRevision is ulong current && current >= revision) return receivers;
         var nextDevices = result.GetProperty("devices").EnumerateArray().Select(ReadDevice).ToArray();

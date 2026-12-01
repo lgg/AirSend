@@ -445,8 +445,20 @@ public sealed partial class MainWindow
             recoveringStatusShown = true;
             return;
         }
-        if (status.GetProperty("status").GetString() == "streaming")
+        if (phase == "streaming")
         {
+            // Resume may have succeeded in the engine before the UI's
+            // follow-up status request failed. Reconcile from authoritative
+            // state rather than leaving a second Resume action available.
+            if (pendingResume is not null)
+            {
+                if (standbyRoutes is not null)
+                    foreach (var (id, route) in standbyRoutes) active[id] = route;
+                pendingResume = null;
+                standbyRoutes = null;
+                receiverVolumeSignature = null;
+                Status.Text = "";
+            }
             ApplyGroupRoutes(status);
             if (recoveringStatusShown) { Status.Text = ""; recoveringStatusShown = false; }
             if (AppWindow.IsVisible && Environment.TickCount64 >= refreshVolumesAt)
