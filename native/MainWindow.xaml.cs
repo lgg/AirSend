@@ -866,7 +866,7 @@ public sealed partial class MainWindow : Window
         if (!await Ask(L("¿Olvidar la confirmación local?", "Forget the local Home pair confirmation?"))) return;
         await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["stereo:".Length..], enabled = false });
         if (output?.Id == receiver.Id) { output = null; connectedRoute = null; }
-        await RefreshAfterForgettingPair();
+        await RefreshAfterForgettingPair(receiver.Id["stereo:".Length..]);
     });
 
     private async void OnForgetAllStereoPairs(object sender, RoutedEventArgs args) => await Run(async () =>
@@ -880,17 +880,20 @@ public sealed partial class MainWindow : Window
         await RefreshAfterForgettingPair();
     });
 
-    private async Task RefreshAfterForgettingPair()
+    private async Task RefreshAfterForgettingPair(string? forgottenId = null)
     {
-        var previousRevision = deviceRevision;
-        try { await ReadDevices(); }
-        finally
-        {
-            // A retained unavailable pair may exist only in the UI. Forgetting
-            // it does not necessarily change the engine's discovery revision.
-            // Also remove the retained row if the follow-up read fails.
-            if (deviceRevision == previousRevision && !quitting) RenderReceivers();
-        }
+        // The confirmation has already been removed from persistent storage.
+        // Never render a confirmed card from the old snapshot while waiting
+        // for the next probe, or if that probe fails. Leave explicit pairs
+        // and unrelated local confirmations alone.
+        discovered = discovered.Select(d => d.Pair is { } pair
+            && pair.StartsWith("local:", StringComparison.Ordinal)
+            && (forgottenId is null || pair == forgottenId)
+                ? d with { Pair = null } : d).ToArray();
+        // Force a full snapshot, even if the engine revision has not changed.
+        deviceRevision = null;
+        if (!quitting) RenderReceivers();
+        await ReadDevices();
     }
 
     private async Task<bool> Ask(string title) => await new ContentDialog

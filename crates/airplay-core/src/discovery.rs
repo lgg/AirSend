@@ -100,11 +100,13 @@ impl Device {
         });
         let mut normalized: HashMap<String,String> = HashMap::new();
         let mut stereo_conflicts = std::collections::BTreeSet::new();
+        let mut group_root_conflicts = std::collections::BTreeSet::new();
         let mut ambiguous_group = false;
         for (key,value) in entries {
             let key = key.to_ascii_lowercase();
             if [crate::group_info::UNAVAILABLE, crate::group_info::CONFLICT,
-                crate::group_info::TXT_CONFLICT].contains(&key.as_str()) { continue; }
+                crate::group_info::TXT_CONFLICT, crate::group_info::GROUP_ROOT_CONFLICT]
+                .contains(&key.as_str()) { continue; }
             if let Some(previous) = normalized.insert(key.clone(),value.clone()) {
                 let relevant = crate::group_info::GROUP_KEYS.contains(&key.as_str())
                     || matches!(key.as_str(),"deviceid" | "model");
@@ -117,9 +119,18 @@ impl Device {
                     if key == "tsid" {
                         stereo_conflicts.extend([previous.as_str(),value.as_str()].into_iter()
                             .filter_map(normalize_stereo_id));
+                    } else if matches!(key.as_str(), "gid" | "pgid") {
+                        // Retain every recognizable root from contradictory
+                        // advertisements, even if the chosen value is unrelated.
+                        group_root_conflicts.extend([previous.as_str(),value.as_str()].into_iter()
+                            .filter_map(|v| v.split('+').next().and_then(normalize_stereo_id)));
                     }
                 }
             }
+        }
+        if !group_root_conflicts.is_empty() {
+            normalized.insert(crate::group_info::GROUP_ROOT_CONFLICT.into(),
+                group_root_conflicts.into_iter().collect::<Vec<_>>().join(","));
         }
         if ambiguous_group {
             normalized.insert(crate::group_info::TXT_CONFLICT.into(),

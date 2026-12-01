@@ -141,9 +141,12 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         // still requires a fully valid and matching compound ID below.
         let claims_root = |value: &str| value.split('+').next()
             .and_then(valid_uuid).is_some_and(|r| r == root);
-        let matching: Vec<_> = physical.iter().filter(|(_, paths)| paths.iter().any(|d|
-            d.group_id.as_deref().is_some_and(claims_root)
+        let device_claims_root = |d: &Device| d.group_id.as_deref().is_some_and(claims_root)
             || d.txt.get("pgid").is_some_and(|v| claims_root(v))
+            || d.txt.get(crate::group_info::GROUP_ROOT_CONFLICT)
+                .is_some_and(|roots| roots.split(',').any(|r| r == root));
+        let matching: Vec<_> = physical.iter().filter(|(_, paths)| paths.iter().any(|d|
+            device_claims_root(d)
         )).collect();
         if matching.len() != 2 { continue; }
         let leader_id = leader.receiver_id();
@@ -160,8 +163,7 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         let member_id = member.receiver_id();
         if devices.iter().any(|d| live(d) && d.receiver_id() != leader_id
             && d.receiver_id() != member_id
-            && (d.group_id.as_deref().is_some_and(claims_root)
-                || d.txt.get("pgid").is_some_and(|v| claims_root(v)))) {
+            && device_claims_root(d)) {
             continue;
         }
         // Another live route with explicit stereo metadata takes precedence.
@@ -326,6 +328,32 @@ mod tests {
             third.txt.insert("pgid".into(), claim);
             d.push(third);
             assert!(stereo_candidates(&d).is_empty());
+        }
+    }
+
+    #[test]
+    fn contradictory_third_group_claims_survive_normalization_and_block_candidates() {
+        for (lower, upper) in [("gid", "GID"), ("pgid", "PGID")] {
+            for service in ["_airplay", "_raop"] {
+                let mut d = members(GID);
+                let mut txt = HashMap::from([
+                    ("deviceid".into(), "001122334477".into()),
+                    ("model".into(), "AudioAccessory5,1".into()),
+                    (lower.into(), "unrelated".into()),
+                    (upper.into(), GID.into()),
+                ]);
+                // Internal evidence markers must never be accepted from the wire.
+                txt.insert(crate::group_info::GROUP_ROOT_CONFLICT.into(), "forged".into());
+                let mut third = Device::from_txt(format!("third.{service}._tcp.local."),
+                    "Third".into(), "third.local.".into(), vec!["192.0.2.77".parse().unwrap()], 7000, txt);
+                assert_eq!(third.txt.get(crate::group_info::GROUP_ROOT_CONFLICT).map(String::as_str), Some(ROOT));
+                assert_eq!(third.txt.get(lower).map(String::as_str), Some("unrelated"));
+                d.push(third.clone());
+                assert!(stereo_candidates(&d).is_empty());
+                third.available = false;
+                d[2] = third;
+                assert_eq!(stereo_candidates(&d).len(), 1);
+            }
         }
     }
 

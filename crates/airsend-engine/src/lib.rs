@@ -1787,7 +1787,13 @@ async fn save_standby_options(app: &AppHandle, options: standby::Options) -> Res
 
 async fn resume_streaming(app: AppHandle) -> Result<(), String> {
     let state = app.streaming();
+    let requested_generation = state.control.current();
     let _operation = state.operation.lock().await;
+    // A queued Resume belongs to the session observed on entry, never to
+    // a replacement session that reached standby while it was waiting.
+    if state.control.current() != requested_generation {
+        return Err("session_cancelled".into());
+    }
     let pending = state
         .standby
         .lock()
@@ -2302,6 +2308,37 @@ mod standby_session_tests {
         assert_eq!(status["status"],"disconnected");
         assert_eq!(status["generation"],next);
     }
+    #[tokio::test]
+    async fn queued_resume_cannot_resume_a_newer_pending_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        let state = app.streaming();
+        let original = state.control.begin().generation;
+        let operation = state.operation.lock().await;
+        *state.standby.lock().unwrap() = Some(PendingResume {
+            generation: original, targets: Vec::new(), latency_ms: 3000,
+            group_mode: true, group_binding: None,
+        });
+        // Poll once while holding the operation lock to deterministically
+        // register the original generation before replacing the pending state.
+        let mut resume = Box::pin(resume_streaming(app.clone()));
+        tokio::select! {
+            biased;
+            result = &mut resume => panic!("resume unexpectedly completed: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let replacement = state.control.begin().generation;
+        *state.standby.lock().unwrap() = Some(PendingResume {
+            generation: replacement, targets: Vec::new(), latency_ms: 3000,
+            group_mode: true, group_binding: None,
+        });
+        emit_session(&app, replacement, "standby");
+        drop(operation);
+        assert_eq!(resume.await, Err("session_cancelled".into()));
+        assert_eq!(state.standby.lock().unwrap().as_ref().unwrap().generation, replacement);
+        assert_eq!(get_session_status(state).await.unwrap()["status"], "standby");
+    }
+
     #[tokio::test]
     async fn stop_clears_the_pending_resume_without_starting_a_connection() {
         let directory = tempfile::tempdir().unwrap();

@@ -15,6 +15,8 @@ pub const GROUP_KEYS: &[&str] = &["gid", "pgid", "gpn", "tsid", "igl", "gcgl",
 pub const UNAVAILABLE: &str = "airsend-local-group-probe-unavailable";
 pub const CONFLICT: &str = "airsend-local-conflicting-tsid";
 pub const TXT_CONFLICT: &str = "airsend-local-conflicting-advertisement";
+/// Normalized leading UUIDs from contradictory gid/pgid TXT advertisements.
+pub const GROUP_ROOT_CONFLICT: &str = "airsend-local-conflicting-group-roots";
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const REQUEST: &[u8] = b"GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/950.7.1\r\nX-Apple-ProtocolVersion: 1\r\nAccept: application/x-apple-binary-plist\r\n\r\n";
@@ -54,6 +56,7 @@ pub fn same_topology(a: &Device, b: &Device) -> bool {
         && a.addresses.iter().all(|ip| b.addresses.contains(ip))
         && GROUP_KEYS.iter().all(|key| a.txt.get(*key) == b.txt.get(*key))
         && a.txt.get(TXT_CONFLICT) == b.txt.get(TXT_CONFLICT)
+        && a.txt.get(GROUP_ROOT_CONFLICT) == b.txt.get(GROUP_ROOT_CONFLICT)
         && a.group_id == b.group_id && a.tight_sync_id == b.tight_sync_id
         && a.group_name == b.group_name && a.is_group_leader == b.is_group_leader
 }
