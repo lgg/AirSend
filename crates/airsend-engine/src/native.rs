@@ -12,6 +12,7 @@ use crate::AppHandle;
 #[derive(Default)]
 struct Updates {
     discovery: AtomicU64,
+    snapshot_revision: AtomicU64,
     devices_query: tokio::sync::Mutex<()>,
     last_snapshot: Mutex<Option<Value>>,
     error: Mutex<Option<Value>>,
@@ -263,6 +264,12 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
                 let _ = app.refresh_homepod_group_metadata().await?;
             }
             let (mut devices, candidates) = app.stereo_snapshot()?;
+            // mDNS address ordering is not meaningful. Canonicalize it before
+            // comparing UI snapshots so it cannot rebuild the speaker list.
+            for device in &mut devices {
+                device.addresses.sort_unstable();
+                device.addresses.dedup();
+            }
             devices.sort_by(|a,b| a.id.cmp(&b.id));
             let mut snapshot = json!({ "devices": devices, "stereo_candidates": candidates });
             // A time-based expiry can change a pair without any DNS-SD event.
@@ -271,10 +278,10 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
                 let mut last = host.updates.last_snapshot.lock().map_err(|e| e.to_string())?;
                 if last.as_ref() != Some(&snapshot) {
                     *last = Some(snapshot.clone());
-                    host.updates.discovery.fetch_add(1, Ordering::Release);
+                    host.updates.snapshot_revision.fetch_add(1, Ordering::Release);
                 }
             }
-            let revision = host.updates.discovery.load(Ordering::Acquire);
+            let revision = host.updates.snapshot_revision.load(Ordering::Acquire);
             if since == Some(revision) {
                 Ok(Value::Null)
             } else {

@@ -75,7 +75,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="280" />
                 </Grid.ColumnDefinitions>
-                <ScrollViewer x:Name="SpeakersScroll" VerticalScrollBarVisibility="Auto" Background="Transparent">
+                <ScrollViewer x:Name="SpeakersScroll" VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Auto" Background="Transparent">
                     <StackPanel x:Name="SpeakersView" Background="Transparent" Spacing="16" Padding="0,0,18,12">
                         <Grid>
                             <TextBlock x:Name="SpeakersTitle" VerticalAlignment="Center" Style="{StaticResource TitleTextBlockStyle}" />
@@ -89,7 +89,7 @@
                                 </Button>
                             </StackPanel>
                         </Grid>
-                        <StackPanel x:Name="Receivers" Spacing="8" />
+                        <StackPanel x:Name="Receivers" Spacing="8" Background="Transparent" />
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Spacing="3">

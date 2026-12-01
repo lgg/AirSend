@@ -18,6 +18,14 @@ fn live(device: &Device) -> bool {
     device.available && !device.manual
 }
 
+/// Native stereo needs a known physical receiver and an AirPlay 2 route,
+/// not just an advertised group name or a RAOP-only record.
+pub fn usable_stereo_route(device: &Device) -> bool {
+    live(device) && airplay(device) && device.kind == DeviceKind::HomePod
+        && device.supports_airplay2 && device.hardware_id.is_some()
+        && !device.addresses.is_empty() && device.port != 0
+}
+
 /// Normalize explicit IDs across live routes only. Conflicts and groups with
 /// more than two physical members must not be presented as native pairs.
 pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
@@ -120,8 +128,8 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
     let mut result = Vec::new();
     for routes in physical.values() {
         let [leader] = routes.as_slice() else { continue; };
-        if !usable_candidate_observation(leader) || leader.kind != DeviceKind::HomePod || !leader.supports_airplay2
-            || leader.hardware_id.is_none() || !leader.is_group_leader
+        if !usable_candidate_observation(leader) || !usable_stereo_route(leader)
+            || !leader.is_group_leader
             || !flag(leader, "gcgl") || theater(leader)
             || leader.txt.contains_key("pgid") || leader.tight_sync_id.is_some()
             || leader.addresses.is_empty() { continue; }
@@ -139,7 +147,7 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         let leader_id = leader.receiver_id();
         let Some((_, paths)) = matching.into_iter().find(|(id, _)| id.as_str() != leader_id.as_str()) else { continue; };
         let [member] = paths.as_slice() else { continue; };
-        if !usable_candidate_observation(member) || member.kind != DeviceKind::HomePod || !member.supports_airplay2 || member.hardware_id.is_none()
+        if !usable_candidate_observation(member) || !usable_stereo_route(member)
             || member.model.is_none() || member.model != leader.model
             || (member.port == leader.port && member.addresses.iter().any(|ip| leader.addresses.contains(ip)))
             || member.is_group_leader || !flag(member, "gcgl") || !flag(member, "pgcgl")
@@ -198,7 +206,8 @@ pub fn stereo_pairs(devices: &[Device]) -> Vec<StereoPair> {
         if let Some(id) = &device.tight_sync_id {
             let members = groups.entry(id.clone()).or_default();
             let old = members.get(&device.receiver_id());
-            if old.is_none() || (airplay(device) && !old.is_some_and(airplay)) {
+            if old.is_none() || (usable_stereo_route(device) && !old.is_some_and(usable_stereo_route))
+                || (airplay(device) && !old.is_some_and(airplay)) {
                 members.insert(device.receiver_id(), device.clone());
             }
         }
@@ -209,7 +218,9 @@ pub fn stereo_pairs(devices: &[Device]) -> Vec<StereoPair> {
         StereoPair {
             id: format!("stereo:{id}"),
             name: members.iter().find_map(|d| d.group_name.clone()).unwrap_or_else(|| "HomePod".into()),
-            complete: members.len() == 2 && members.iter().all(|d| d.available),
+            complete: members.len() == 2 && members.iter().all(usable_stereo_route)
+                && !(members[0].port == members[1].port
+                    && members[0].addresses.iter().any(|ip| members[1].addresses.contains(ip))),
             member_ids: members.into_iter().map(|d| d.id).collect(),
         }
     }).collect();
@@ -383,6 +394,20 @@ mod tests {
             member.txt.insert("tsid".into(),"not-a-uuid".into());
         }
         assert!(stereo_candidates(&d).is_empty());
+    }
+    #[test]
+    fn explicit_pairs_need_usable_airplay_routes_and_distinct_endpoints() {
+        let mut d=members(GID);
+        for device in &mut d { device.tight_sync_id=Some(ROOT.into()); }
+        assert!(stereo_pairs(&d)[0].complete);
+        d[1].supports_airplay2=false;
+        assert!(!stereo_pairs(&d)[0].complete);
+        d[1].supports_airplay2=true;
+        d[1].addresses=d[0].addresses.clone();
+        assert!(!stereo_pairs(&d)[0].complete);
+        d[1].addresses=vec!["192.0.2.2".parse().unwrap()];
+        d[1].hardware_id=None;
+        assert!(!stereo_pairs(&d)[0].complete);
     }
     #[test]
     fn explicit_group_with_three_receivers_is_not_a_stereo_pair() {

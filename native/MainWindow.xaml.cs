@@ -286,6 +286,14 @@ public sealed partial class MainWindow : Window
         var wheel = args.GetCurrentPoint(SpeakersView).Properties;
         if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0 || SpeakersScroll.ScrollableHeight <= 0)
             return;
+        // Don't steal the wheel from an open dropdown or nested scroll area.
+        for (var element = args.OriginalSource as DependencyObject;
+            element is not null && element != SpeakersView;
+            element = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(element))
+        {
+            if (element is ComboBox { IsDropDownOpen: true } || element is ScrollViewer)
+                return;
+        }
         // Handle before the outer ScrollViewer to avoid double scrolling. The delta is
         // proportional so high-resolution wheels and partial detents work as well.
         var offset = Math.Clamp(SpeakersScroll.VerticalOffset - wheel.MouseWheelDelta / 120.0 * 48.0,
@@ -392,6 +400,10 @@ public sealed partial class MainWindow : Window
                     .ThenBy(d => d.Id).ToArray());
             }).OrderByDescending(r => r.Routes.Any(d => d.Kind == "homepod")).ThenBy(r => r.Name).ThenBy(r => r.Id).ToArray();
         UpdateGroupChoices(individuals.Where(r => r.Routes.Any(d => d.Kind == "homepod" && d.Available)).ToArray());
+        // Refresh a selected individual from current discovery too; otherwise
+        // a later Send could still use the old route list after an IP change.
+        if (output is { Members: null } individual)
+            output = individuals.FirstOrDefault(r => r.Id == individual.Id) ?? individual;
         var list = individuals.ToList();
         if (StereoPairs.IsOn == true)
         {
@@ -479,7 +491,7 @@ public sealed partial class MainWindow : Window
             label.Children.Add(details);
             var action = new Button { Tag = receiver, VerticalAlignment = VerticalAlignment.Center };
             action.Click += OnConnect;
-            var row = new Grid { ColumnSpacing = 12 };
+            var row = new Grid { ColumnSpacing = 12, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Grid.SetColumn(action, 1);
@@ -551,11 +563,17 @@ public sealed partial class MainWindow : Window
         var deadline = System.Diagnostics.Stopwatch.StartNew();
         do
         {
-            receiver = (await ReadDevices()).FirstOrDefault(r => !r.Candidate && r.Routes.Any(d => d.Addresses.Contains(ip)));
+            receiver = (await ReadDevices()).FirstOrDefault(r => !r.Candidate && r.Members is null
+                && r.Routes.Any(d => d.Available && d.Port == port && d.Addresses.Contains(ip)));
             if (receiver is null) await Task.Delay(250);
         } while (receiver is null && deadline.Elapsed < TimeSpan.FromSeconds(6));
         if (receiver is null)
         {
+            // A saved single receiver must not create a duplicate manual row
+            // when the same endpoint is already covered by a stereo card.
+            if (receivers.Any(r => !r.Candidate && r.Members is not null
+                && r.Members.SelectMany(m => m.Routes).Any(d => d.Available && d.Port == port && d.Addresses.Contains(ip))))
+                return;
             var added = ReadDevice(await NativeEngine.Invoke(new { command = "add_manual_device", ip, port, name }));
             receiver = (await ReadDevices()).First(r => r.Id == added.Group);
         }

@@ -83,7 +83,10 @@ The legacy Tauri interface does not expose local confirmation.
    temporary two-device multiroom group, a failed /info request, and the
    Forget action. None should silently create an unconfirmed stereo pair.
 6. Verify standby/resume and Stop when discovery changes during playback.
-7. Verify mouse-wheel scrolling over empty areas, speaker cards and buttons.
+7. Verify mouse-wheel scrolling over empty areas, speaker cards and buttons,
+   high-resolution wheels and open group-selection dropdowns. Repeated
+   unchanged discovery notifications should not recreate the list or interrupt
+   scrolling.
 
 Do not publish real device identifiers, names, local addresses, credentials,
 or raw diagnostic captures. Regression fixtures use synthetic data.

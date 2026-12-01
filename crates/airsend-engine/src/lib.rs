@@ -839,8 +839,7 @@ impl GroupBinding {
         for identity in &self.identities {
             let mut matching: Vec<_> = devices.iter().filter(|d| d.available
                 && d.receiver_id() == *identity && !d.addresses.is_empty()
-                && (self.pair_id.is_none() || (!d.manual && d.kind == cap_core::DeviceKind::HomePod
-                    && d.supports_airplay2 && d.id.to_ascii_lowercase().contains("._airplay._tcp.")
+                && (self.pair_id.is_none() || (cap_core::groups::usable_stereo_route(d)
                     && d.tight_sync_id == self.pair_id))).collect();
             // The same deterministic preference as the native Speakers UI.
             matching.sort_by(|a,b| {
@@ -865,13 +864,19 @@ impl GroupBinding {
         }
         let cache = app.discovery().cache.lock().map_err(|e| e.to_string())?;
         let resolved = app.resolve_stereo_snapshot(cache.values().cloned().collect()).0;
-        let ids = self.route_ids(&resolved)?;
         let mut result = Vec::new();
         for (index,(ip,port,_,_)) in targets.iter().enumerate() {
             let ip: IpAddr = ip.parse().map_err(|_| "invalid_ip")?;
-            let route = resolved.iter().find(|d| d.id == ids[index] && d.available
-                && d.port == *port && d.addresses.contains(&ip))
-                .ok_or("receiver_unavailable")?;
+            // Keep the selected endpoint even if a different DNS service for
+            // this same receiver sorts first. Never choose by IP alone.
+            let route = resolved.iter().filter(|d| d.available
+                && d.receiver_id() == self.identities[index] && d.port == *port && d.addresses.contains(&ip)
+                && (self.pair_id.is_none() || (cap_core::groups::usable_stereo_route(d)
+                    && d.tight_sync_id == self.pair_id)))
+                .min_by(|a,b| {
+                    let airplay = |d: &Device| d.id.to_ascii_lowercase().contains("._airplay._tcp.");
+                    airplay(b).cmp(&airplay(a)).then_with(|| a.id.cmp(&b.id))
+                }).ok_or("receiver_unavailable")?;
             if resolved.iter().any(|d| d.available && !d.manual && d.port == *port
                 && d.addresses.contains(&ip) && d.receiver_id() != self.identities[index]) {
                 return Err("ambiguous_group_endpoint".into());
@@ -976,8 +981,7 @@ fn group_selection(app: &AppHandle, device_ids: &[String], stereo_pair: bool) ->
             return Err("group_requires_two_receivers".into());
         }
         if stereo_pair
-            && (devices.iter().any(|d| d.kind != cap_core::DeviceKind::HomePod
-                    || !d.supports_airplay2 || !d.id.to_ascii_lowercase().contains("._airplay._tcp."))
+            && (devices.iter().any(|d| !cap_core::groups::usable_stereo_route(d))
                 || devices[0].tight_sync_id.is_none()
                 || devices[0].tight_sync_id != devices[1].tight_sync_id)
         {
@@ -1052,6 +1056,10 @@ pub(crate) async fn start_group_streaming_checked(
     let _operation = state.operation.lock().await;
     if state.control.current() != generation {
         return Err("session_cancelled".into());
+    }
+    // Standby may have appeared while waiting for the operation lock.
+    if state.standby.lock().unwrap().is_some() {
+        return Err("resume_required".into());
     }
     // Before playing a locally confirmed pair, recheck /info under the same
     // operation lock used by streaming. Never substitute a different receiver.

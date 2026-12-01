@@ -273,6 +273,18 @@ public sealed partial class MainWindow
 
     private static void FillGroupChoices(ComboBox box, Receiver[] choices, Receiver? selected)
     {
+        // Topology polling can refresh route metadata while the dropdown is
+        // open. Reuse its items when the visible choices have not changed.
+        var existing = box.Items.OfType<ComboBoxItem>().ToArray();
+        if (existing.Length == choices.Length && existing.Select(item => (item.Tag as Receiver)?.Id)
+            .SequenceEqual(choices.Select(r => r.Id))
+            && existing.Select(item => item.Content as string).SequenceEqual(choices.Select(r => r.Name)))
+        {
+            for (var index = 0; index < existing.Length; index++) existing[index].Tag = choices[index];
+            var selection = existing.FirstOrDefault(item => (item.Tag as Receiver)?.Id == selected?.Id);
+            if (box.SelectedItem != selection) box.SelectedItem = selection;
+            return;
+        }
         box.Items.Clear();
         foreach (var receiver in choices)
         {
@@ -289,10 +301,18 @@ public sealed partial class MainWindow
 
     private static Device? GroupRoute(Receiver receiver, Receiver? pair) =>
         receiver.Routes.FirstOrDefault(route => route.Available && route.Addresses.Length != 0
-            && (pair is null || (route.IsAirPlay && route.AirPlay2 && pair.Id == "stereo:" + route.Pair)));
+            && (pair is null || (route.IsAirPlay && route.AirPlay2 && route.HardwareId is not null
+                && route.Port != 0 && pair.Id == "stereo:" + route.Pair)));
 
-    private static bool IsCompletePair(Receiver receiver) => !receiver.Candidate && !receiver.Retained && receiver.Members is { Length: 2 } members
-        && members.All(member => GroupRoute(member, receiver) is not null);
+    private static bool IsCompletePair(Receiver receiver)
+    {
+        if (receiver.Candidate || receiver.Retained || receiver.Members is not { Length: 2 } members
+            || members[0].Id == members[1].Id) return false;
+        var first = GroupRoute(members[0],receiver);
+        var second = GroupRoute(members[1],receiver);
+        return first is not null && second is not null
+            && (first.Port != second.Port || !first.Addresses.Intersect(second.Addresses).Any());
+    }
 
     private async void OnGroupPlay(object sender, RoutedEventArgs args) => await Run(async () =>
     {
