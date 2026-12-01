@@ -1025,12 +1025,12 @@ pub async fn start_group_streaming(
     if device_ids.len() != 2 || device_ids[0] == device_ids[1] {
         return Err("group_requires_two_receivers".into());
     }
-    start_group_streaming_checked(app, device_ids, stereo_pair, latency_ms, state, None).await
+    start_group_streaming_checked(app, device_ids, stereo_pair, latency_ms, state, None, None).await
 }
 
 pub(crate) async fn start_group_streaming_checked(
     app: AppHandle, device_ids: Vec<String>, stereo_pair: bool, latency_ms: u32,
-    state: &StreamingState, expected_pair: Option<String>,
+    state: &StreamingState, expected_pair: Option<String>, expected_members: Option<Vec<String>>,
 ) -> Result<Vec<StreamingInfo>, String> {
     let previous_generation = state.control.current();
     cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
@@ -1048,7 +1048,9 @@ pub(crate) async fn start_group_streaming_checked(
         Err(_) if local_expected => None,
         Err(error) => return Err(error),
     };
-    if initial.as_ref().is_some_and(|s| expected_pair.as_ref().is_some_and(|id| s.pair_id.as_ref() != Some(id))) {
+    if initial.as_ref().is_some_and(|s|
+        expected_pair.as_ref().is_some_and(|id| s.pair_id.as_ref() != Some(id))
+        || expected_members.as_ref().is_some_and(|ids| s.identities != *ids)) {
         return Err("stereo_candidate_changed".into());
     }
     let local = local_expected || initial.as_ref().and_then(|s| s.pair_id.as_deref())
@@ -1093,7 +1095,8 @@ pub(crate) async fn start_group_streaming_checked(
     }
     let selection = match group_selection(&app, &device_ids, stereo_pair) {
         Ok(current) if initial.as_ref().map_or(true, |s| s.same_selection(&current))
-            && expected_pair.as_ref().map_or(true, |id| current.pair_id.as_ref() == Some(id)) => current,
+            && expected_pair.as_ref().map_or(true, |id| current.pair_id.as_ref() == Some(id))
+            && expected_members.as_ref().map_or(true, |ids| current.identities == *ids) => current,
         _ => {
             monitor_active(&app, state, generation).await;
             return Err("stereo_candidate_changed".into());
@@ -1481,7 +1484,11 @@ pub async fn remove_streaming(ip: String, port: u16, state: &StreamingState) -> 
     }
     if active.outputs.is_empty() {
         if let Some(mut empty) = slot.take() {
+            let generation = empty.generation.load(std::sync::atomic::Ordering::SeqCst);
             empty.shutdown();
+            if state.control.current() == generation {
+                *state.phase.lock().unwrap() = (generation,"disconnected");
+            }
         }
     }
     Ok(())
@@ -2205,7 +2212,7 @@ mod standby_session_tests {
         let other=app.clone();
         let task=tokio::spawn(async move {
             start_group_streaming_checked(other.clone(),vec!["a".into(),"b".into()],true,3000,
-                other.streaming(),Some("local:example".into())).await
+                other.streaming(),Some("local:example".into()),None).await
         });
         tokio::task::yield_now().await;
         *state.standby.lock().unwrap()=Some(PendingResume {
@@ -2827,6 +2834,24 @@ mod group_binding_tests {
         app.discovery().cache.lock().unwrap().insert(third.id.clone(),third);
         assert!(binding.descriptors(&app,&selection.targets).is_err());
         assert!(group_selection(&app,&ids,true).is_err());
+    }
+    #[tokio::test]
+    async fn stale_ui_member_identity_is_rejected_before_connection() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let a=route("020000000001","a","192.0.2.1",PAIR);
+        let b=route("020000000002","b","192.0.2.2",PAIR);
+        let ids=vec![a.id.clone(),b.id.clone()];
+        let expected=vec![a.receiver_id(),"hardware:020000000003".into()];
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            for d in [a,b] { cache.insert(d.id.clone(),d); }
+        }
+        let generation=app.streaming().control.current();
+        let result=start_group_streaming_checked(app.clone(),ids,true,3000,app.streaming(),
+            Some(PAIR.into()),Some(expected)).await;
+        assert!(matches!(result,Err(error) if error=="stereo_candidate_changed"));
+        assert_eq!(app.streaming().control.current(),generation);
     }
     #[test]
     fn duplicate_group_endpoint_is_rejected_even_for_synchronized_test() {

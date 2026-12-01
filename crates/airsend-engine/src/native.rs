@@ -81,6 +81,7 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
                 argument::<u32>(&mut request, "latency_ms")?,
                 app.streaming(),
                 argument::<Option<String>>(&mut request, "expected_pair")?,
+                argument::<Option<Vec<String>>>(&mut request, "expected_members")?,
             )
             .await?,
         ),

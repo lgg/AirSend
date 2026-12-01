@@ -57,7 +57,10 @@ a replacement group's volume. Session generation checks are performed after
 acquiring the operation lock and before replacing a pending resume or a
 recovered stream. Starting a group or changing latency advances the session
 generation only if the originally observed generation is still current.
-Stop cancels queued master-volume changes.
+Stop cancels queued master-volume changes. The native Cancel action keeps the UI
+busy until in-flight preparation and cleanup finish. UI group starts carry the
+selected physical member identities as well as the expected pair ID; a stale
+card cannot silently switch to different speakers with the same advertised ID.
 Local confirmations get a fresh /info check before an idle start, including
 after cached metadata expires. Switching directly from an active session to
 a local pair requires Stop first. The

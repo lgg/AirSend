@@ -55,6 +55,7 @@ public sealed partial class MainWindow : Window
     private (string Ip, int Port)? connectedRoute;
     private bool english;
     private bool busy;
+    private Task? cancellationStop;
     private bool quitting;
     private bool quitRequested;
     private bool recovering;
@@ -276,6 +277,18 @@ public sealed partial class MainWindow : Window
         catch (Exception error) { Status.Text = error.Message; }
         finally
         {
+            // Cancel is allowed while an async native operation is in flight.
+            // Keep the UI busy until both that operation and its Stop finish.
+            // A final Stop also covers a native call queued before cancellation
+            // but dispatched only after the first Stop.
+            if (cancelRequested)
+            {
+                try { if (cancellationStop is not null) await cancellationStop; }
+                catch (Exception error) { Status.Text = error.Message; }
+                try { await Stop(); }
+                catch (Exception error) { Status.Text = error.Message; }
+                cancellationStop = null;
+            }
             cancelRequested = false;
             busy = false;
             UpdateControls();
@@ -422,8 +435,14 @@ public sealed partial class MainWindow : Window
                 // change an active connection or hide its Disconnect action.
                 var pair = new Receiver("stereo:" + group.Key, name, members.Select(r => r.Routes[0]).ToArray(), members);
                 if (!IsCompletePair(pair)) continue;
+                var sessionActive = active.Count != 0 || recovering || pendingResume is not null;
+                if (sessionActive && output is { Members: not null } selectedPair
+                    && selectedPair.Id == pair.Id && !SamePairMembers(selectedPair,pair))
+                    continue;
+                var playingThisPair = synchronized && output is { Members: not null } playingPair
+                    && playingPair.Id == pair.Id && SamePairMembers(playingPair,pair);
                 list.RemoveAll(r => members.Contains(r)
-                    && (synchronized || (!active.ContainsKey(r.Id) && output?.Id != r.Id)));
+                    && (playingThisPair || (!active.ContainsKey(r.Id) && output?.Id != r.Id)));
                 list.Add(pair);
             }
             foreach (var candidate in stereoCandidates)
@@ -447,9 +466,11 @@ public sealed partial class MainWindow : Window
         }
         else if (output is { Members: not null } idlePair)
         {
-            var refreshed = list.FirstOrDefault(r => r.Id == idlePair.Id && !r.Candidate);
+            var refreshed = list.FirstOrDefault(r => r.Id == idlePair.Id && !r.Candidate
+                && SamePairMembers(idlePair,r));
             if (refreshed is not null) output = refreshed;
-            else if (StereoPairs.IsOn == true && idlePair.Id.StartsWith("stereo:local:", StringComparison.Ordinal))
+            else if (StereoPairs.IsOn == true && idlePair.Id.StartsWith("stereo:local:", StringComparison.Ordinal)
+                && !list.Any(r => r.Id == idlePair.Id))
             {
                 output = idlePair with { Retained = true };
                 list.Add(output);
@@ -523,6 +544,10 @@ public sealed partial class MainWindow : Window
             Receivers.Children.Add(new Border { Child = row });
         }
     }
+
+    private static bool SamePairMembers(Receiver first, Receiver second) =>
+        first.Members is { Length: 2 } a && second.Members is { Length: 2 } b
+        && a.Select(m => m.Id).ToHashSet(StringComparer.Ordinal).SetEquals(b.Select(m => m.Id));
 
     private static bool IsAvailable(Receiver receiver) =>
         receiver.Members is not null ? IsCompletePair(receiver) : receiver.Routes.Any(route => route.Available);
@@ -628,6 +653,7 @@ public sealed partial class MainWindow : Window
         Exception? lastError = null;
         foreach (var (ip, port, id) in routes)
         {
+            if (cancelRequested) throw new InvalidOperationException("session_cancelled");
             try
             {
                 await NativeEngine.Invoke(new { command, ip, port, device_id = id, name = receiver.Name, volume = preferences.GetProperty("volume").GetDouble(), latency_ms = command == "add_streaming" ? latency : preferences.GetProperty("latency_ms").GetUInt32() });

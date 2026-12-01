@@ -332,6 +332,7 @@ public sealed partial class MainWindow
             device_ids = routes.Select(route => route.Id).ToArray(),
             stereo_pair = pair is not null,
             expected_pair = pair is null ? null : pair.Id["stereo:".Length..],
+            expected_members = members.Select(member => member.Id).ToArray(),
             latency_ms = latency
         }));
         if (cancelRequested) return;
@@ -363,12 +364,12 @@ public sealed partial class MainWindow
         }
     }
 
-    private async void OnCancelOperation(object sender, RoutedEventArgs args)
+    private void OnCancelOperation(object sender, RoutedEventArgs args)
     {
+        if (!busy || !cancellable || cancelRequested) return;
         cancelRequested = true;
         UpdateAudioControls();
-        try { await Stop(); }
-        catch (Exception error) { Status.Text = error.Message; }
+        cancellationStop = Stop();
     }
 
     private void SetMuteStatus(string? status)
