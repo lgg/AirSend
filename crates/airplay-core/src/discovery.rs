@@ -105,8 +105,8 @@ impl Device {
         for (key,value) in entries {
             let key = key.to_ascii_lowercase();
             if [crate::group_info::UNAVAILABLE, crate::group_info::CONFLICT,
-                crate::group_info::TXT_CONFLICT, crate::group_info::GROUP_ROOT_CONFLICT]
-                .contains(&key.as_str()) { continue; }
+                crate::group_info::TXT_CONFLICT, crate::group_info::GROUP_ROOT_CONFLICT,
+                crate::group_info::RAW_GROUP_ROOTS].contains(&key.as_str()) { continue; }
             if let Some(previous) = normalized.insert(key.clone(),value.clone()) {
                 let relevant = crate::group_info::GROUP_KEYS.contains(&key.as_str())
                     || matches!(key.as_str(),"deviceid" | "model");

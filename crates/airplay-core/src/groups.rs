@@ -163,7 +163,8 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         let member_id = member.receiver_id();
         if devices.iter().any(|d| live(d) && d.receiver_id() != leader_id
             && d.receiver_id() != member_id
-            && device_claims_root(d)) {
+            && (device_claims_root(d) || d.txt.get(crate::group_info::RAW_GROUP_ROOTS)
+                .is_some_and(|roots| roots.split(',').any(|r| r == root)))) {
             continue;
         }
         // Another live route with explicit stereo metadata takes precedence.
@@ -355,6 +356,21 @@ mod tests {
                 assert_eq!(stereo_candidates(&d).len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn superseded_raw_group_root_blocks_only_third_receiver() {
+        let mut d = members(GID);
+        // Old roots on the selected two devices are not positive membership
+        // evidence and do not prevent using their matching fresh observation.
+        d[0].txt.insert(crate::group_info::RAW_GROUP_ROOTS.into(), ROOT.into());
+        assert_eq!(stereo_candidates(&d).len(), 1);
+        let mut third = speaker("001122334477", "unrelated", true);
+        third.txt.insert(crate::group_info::RAW_GROUP_ROOTS.into(), ROOT.into());
+        d.push(third);
+        assert!(stereo_candidates(&d).is_empty());
+        d[2].available = false;
+        assert_eq!(stereo_candidates(&d).len(), 1);
     }
 
     #[test]

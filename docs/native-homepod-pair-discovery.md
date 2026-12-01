@@ -25,7 +25,10 @@ on both connections; HomePod owns its channel configuration.
   This requires no HAP credentials, pairing, playback setup, or Python.
   Hardware identity and model must match the discovered route. Original mDNS
   data remains unchanged. Timeout, invalid identity or expired observations
-  prevent a local candidate; a third device's raw group claim still counts.
+  prevent a local candidate; a third device's raw group claim still counts,
+  even when a successful direct observation replaces that device's group fields.
+  This conservative check may delay grouping until contradictory advertisements
+  disappear; it never uses the old root as positive evidence of membership.
 - A matching compound group with one leader and one follower is only a
   *possible* Home pair. The native Windows UI requests confirmation that the
   user already has a functioning stereo pair in Apple Home. It does not create
@@ -47,7 +50,8 @@ The grouping toggle is saved locally and defaults to enabled. While disabled,
 periodic /info polling for group candidates is skipped. An ordinary stream
 start or Stop invalidates an in-flight optional background probe so that a
 slow HomePod does not hold the streaming-operation lock until its timeout.
-Forced validation before local pair playback remains unchanged. Confirming a pair
+Optional probes also skip pending standby/resume sessions. Forced validation
+before local pair playback and resume remains unchanged. Confirming a pair
 does not start playback; select the new card and use the existing Send action.
 An active or selected individual remains visible until explicitly switched.
 The group is revalidated against live identities and routes at start.

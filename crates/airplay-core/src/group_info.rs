@@ -17,6 +17,10 @@ pub const CONFLICT: &str = "airsend-local-conflicting-tsid";
 pub const TXT_CONFLICT: &str = "airsend-local-conflicting-advertisement";
 /// Normalized leading UUIDs from contradictory gid/pgid TXT advertisements.
 pub const GROUP_ROOT_CONFLICT: &str = "airsend-local-conflicting-group-roots";
+/// Raw mDNS group roots retained alongside a successful direct observation.
+/// These are only negative evidence against grouping other receivers, never
+/// positive evidence for the observed device's current membership.
+pub const RAW_GROUP_ROOTS: &str = "airsend-local-raw-group-roots";
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const REQUEST: &[u8] = b"GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/950.7.1\r\nX-Apple-ProtocolVersion: 1\r\nAccept: application/x-apple-binary-plist\r\n\r\n";
@@ -32,7 +36,7 @@ pub fn eligible(device: &Device) -> bool {
     device.available && !device.manual && device.kind == DeviceKind::HomePod
         && device.id.to_ascii_lowercase().contains("._airplay._tcp.")
         && device.hardware_id.is_some() && device.model.is_some()
-        && !device.addresses.is_empty()
+        && !device.addresses.is_empty() && device.port != 0
 }
 
 /// Check the identity, endpoint and original group advertisement before using
@@ -52,8 +56,9 @@ pub fn same_topology(a: &Device, b: &Device) -> bool {
     a.available == b.available && a.manual == b.manual && a.kind == b.kind
         && a.id == b.id && a.hardware_id == b.hardware_id
         && a.model == b.model && a.port == b.port && a.supports_airplay2 == b.supports_airplay2
-        && a.addresses.len() == b.addresses.len()
+        // Treat addresses as a set, including duplicate announcements.
         && a.addresses.iter().all(|ip| b.addresses.contains(ip))
+        && b.addresses.iter().all(|ip| a.addresses.contains(ip))
         && GROUP_KEYS.iter().all(|key| a.txt.get(*key) == b.txt.get(*key))
         && a.txt.get(TXT_CONFLICT) == b.txt.get(TXT_CONFLICT)
         && a.txt.get(GROUP_ROOT_CONFLICT) == b.txt.get(GROUP_ROOT_CONFLICT)
@@ -102,6 +107,20 @@ impl GroupInfo {
     /// absent fields. If explicit TSIDs disagree, suppress pair inference.
     pub fn apply(&self, device: &mut Device) -> bool {
         if !self.matches(device) { return false; }
+        // The direct response replaces membership fields for this device,
+        // but must not erase a raw third-device claim that blocks another
+        // locally inferred pair. Keep only the normalized leading UUIDs.
+        let mut raw_roots: std::collections::BTreeSet<String> = device.txt.get(RAW_GROUP_ROOTS)
+            .into_iter().flat_map(|roots| roots.split(',')).map(str::to_owned).collect();
+        for claim in [device.group_id.as_ref(), device.txt.get("pgid")].into_iter().flatten() {
+            if let Some(root) = claim.split('+').next()
+                .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok()).filter(|u| !u.is_nil()) {
+                raw_roots.insert(root.to_string());
+            }
+        }
+        if !raw_roots.is_empty() {
+            device.txt.insert(RAW_GROUP_ROOTS.into(), raw_roots.into_iter().collect::<Vec<_>>().join(","));
+        }
         let explicit = device.tight_sync_id.clone();
         let raw_tsid = device.txt.get("tsid").cloned();
         let direct = self.fields.get("tsid").and_then(|v| uuid::Uuid::parse_str(v.trim()).ok())
@@ -238,6 +257,37 @@ mod tests {
         assert!(!same_route(&raw,&observed));
         let mut other = raw.clone(); other.hardware_id=Some("020000000002".into());
         assert!(!info.apply(&mut other));
+    }
+
+    #[test]
+    fn successful_direct_response_does_not_erase_raw_third_member_claims() {
+        let root = "11111111-1111-4111-8111-111111111111";
+        let parent = "22222222-2222-4222-8222-222222222222";
+        let mut d = device(7000);
+        d.group_id = Some(format!("{root}+malformed"));
+        d.txt.insert("pgid".into(), parent.into());
+        let info = decode_info(&plist_body(&["deviceid=02:00:00:00:00:01", "model=AudioAccessory5,1"])).unwrap();
+        assert!(info.apply(&mut d));
+        assert!(d.group_id.is_none());
+        assert!(!d.txt.contains_key("pgid"));
+        assert_eq!(d.txt[RAW_GROUP_ROOTS], format!("{root},{parent}"));
+        // Applying again cannot silently lose the evidence.
+        assert!(info.apply(&mut d));
+        assert_eq!(d.txt[RAW_GROUP_ROOTS], format!("{root},{parent}"));
+    }
+
+    #[test]
+    fn route_comparison_uses_address_sets_and_rejects_port_zero() {
+        let mut a = device(7000);
+        let mut b = a.clone();
+        a.addresses.push(a.addresses[0]);
+        assert!(same_route(&a, &b));
+        b.addresses.push("192.0.2.10".parse().unwrap());
+        assert!(!same_route(&a, &b));
+        assert!(!same_route(&b, &a));
+        a.port = 0;
+        assert!(!eligible(&a));
+        assert!(!same_route(&a, &a));
     }
 
     #[test]

@@ -2703,7 +2703,8 @@ impl AppHandle {
         let generation = streaming.control.current();
         let Ok(_operation) = streaming.operation.try_lock() else { return Ok(false); };
         if streaming.control.current() != generation
-            || streaming.inner.try_lock().map_or(true, |s| s.is_some()) {
+            || streaming.inner.try_lock().map_or(true, |s| s.is_some())
+            || streaming.standby.lock().map_or(true, |s| s.is_some()) {
             return Ok(false);
         }
         // An optional idle probe must not delay an ordinary stream start or
@@ -2919,6 +2920,28 @@ mod group_binding_tests {
         assert!(!task.await.unwrap().unwrap());
         assert!(app.discovery().group_info.lock().unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn background_group_probe_does_not_delay_pending_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = route("020000000001", "a", "127.0.0.1", PAIR);
+        device.port = listener.local_addr().unwrap().port();
+        app.discovery().cache.lock().unwrap().insert(device.id.clone(), device);
+        let state = app.streaming();
+        let generation = state.control.begin().generation;
+        *state.standby.lock().unwrap() = Some(PendingResume {
+            generation, targets: Vec::new(), latency_ms: 3000,
+            group_mode: true, group_binding: None,
+        });
+        emit_session(&app, generation, "standby");
+        assert!(!tokio::time::timeout(Duration::from_secs(1), app.refresh_homepod_group_metadata())
+            .await.expect("background probe waited for network during standby").unwrap());
+        assert!(app.discovery().group_info.lock().unwrap().is_empty());
+        assert_eq!(get_session_status(state).await.unwrap()["status"], "standby");
+        assert_eq!(state.control.current(), generation);
+    }
+
     #[test]
     fn recovery_uses_physical_identity_and_keeps_volumes_not_old_endpoints() {
         let directory=tempfile::tempdir().unwrap();
