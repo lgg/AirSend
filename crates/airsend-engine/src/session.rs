@@ -18,6 +18,18 @@ impl Default for SessionControl {
 impl SessionControl {
     pub fn begin(&self) -> SessionToken {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.publish(generation)
+    }
+
+    /// Begin only if no competing command has invalidated the observed
+    /// generation. A Stop racing between validation and start must win.
+    pub fn begin_if_current(&self, expected: u64) -> Option<SessionToken> {
+        let next = expected.checked_add(1)?;
+        self.generation.compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+            .ok().map(|_| self.publish(next))
+    }
+
+    fn publish(&self, generation: u64) -> SessionToken {
         // Concurrent commands must never publish an older cancellation generation.
         self.changes.send_if_modified(|current| {
             if generation > *current {
@@ -79,6 +91,19 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn stale_validated_request_cannot_supersede_stop() {
+        let control = SessionControl::default();
+        let original = control.begin().generation;
+        let mut stop = control.begin();
+        assert!(control.begin_if_current(original).is_none());
+        assert_eq!(control.current(), stop.generation);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10),stop.cancelled()).await.is_err());
+        let next=control.begin_if_current(stop.generation).unwrap();
+        assert_eq!(control.current(),next.generation);
+        stop.cancelled().await;
+    }
+
     #[tokio::test]
     async fn replacement_invalidates_old_events_and_keeps_new_token_active() {
         let control = SessionControl::default();

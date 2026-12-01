@@ -1032,6 +1032,7 @@ pub(crate) async fn start_group_streaming_checked(
     app: AppHandle, device_ids: Vec<String>, stereo_pair: bool, latency_ms: u32,
     state: &StreamingState, expected_pair: Option<String>,
 ) -> Result<Vec<StreamingInfo>, String> {
+    let previous_generation = state.control.current();
     cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
     if state.standby.lock().unwrap().is_some() {
         return Err("resume_required".into());
@@ -1055,7 +1056,6 @@ pub(crate) async fn start_group_streaming_checked(
     // A monitor can publish standby while this request waits. Do not
     // invalidate its generation before checking the pending resume under
     // the same operation lock. A concurrent Stop must also win.
-    let previous_generation = state.control.current();
     let _operation = state.operation.lock().await;
     if state.control.current() != previous_generation {
         return Err("session_cancelled".into());
@@ -1063,7 +1063,7 @@ pub(crate) async fn start_group_streaming_checked(
     if state.standby.lock().unwrap().is_some() {
         return Err("resume_required".into());
     }
-    let mut token = state.control.begin();
+    let mut token = state.control.begin_if_current(previous_generation).ok_or("session_cancelled")?;
     let generation = token.generation;
     if state.control.current() != generation {
         return Err("session_cancelled".into());
@@ -1808,12 +1808,13 @@ pub async fn get_session_status(state: &StreamingState) -> Result<serde_json::Va
         }
         None => {
             let phase = state.phase.lock().unwrap();
-            let status = if phase.1.is_empty() {
+            let generation = state.control.current();
+            let status = if phase.0 != generation || phase.1.is_empty() {
                 "disconnected"
             } else {
                 phase.1
             };
-            serde_json::json!({ "generation": state.control.current(), "status": status, "mute_status": "off" })
+            serde_json::json!({ "generation": generation, "status": status, "mute_status": "off" })
         }
     })
 }
@@ -2062,7 +2063,7 @@ pub async fn confirm_latency(
     if state.standby.lock().unwrap().is_some() {
         return Err("resume_required".into());
     }
-    let mut token = state.control.begin();
+    let mut token = state.control.begin_if_current(previous_generation).ok_or("session_cancelled")?;
     let generation = token.generation;
     if generation != state.control.current() {
         return Err("session_cancelled".into());
@@ -2228,6 +2229,11 @@ mod standby_session_tests {
         emit_session(&app,old,"recovering");
         assert_eq!(get_session_status(state).await.unwrap()["status"],"disconnected");
         assert_eq!(*state.phase.lock().unwrap(),(current,"disconnected"));
+        emit_session(&app,current,"recovering");
+        let next=state.control.begin().generation;
+        let status=get_session_status(state).await.unwrap();
+        assert_eq!(status["status"],"disconnected");
+        assert_eq!(status["generation"],next);
     }
     #[tokio::test]
     async fn stop_clears_the_pending_resume_without_starting_a_connection() {
@@ -2427,7 +2433,7 @@ fn start_session_monitor(app: AppHandle, generation: u64) {
                             let operation = state.operation.lock().await;
                             if state.control.current() != generation { return Err("session_cancelled".into()); }
                             let stream = restart_targets(app.clone(), &targets, latency_ms, generation, group_mode, group_binding.as_ref()).await?;
-                            Ok((stream, operation))
+                            Ok::<_, String>((stream, operation))
                         } => result,
                     };
                     match restored {

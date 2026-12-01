@@ -55,7 +55,9 @@ responses. Delayed individual-volume events carry the original session
 generation and physical receiver identity, so a stale slider cannot change
 a replacement group's volume. Session generation checks are performed after
 acquiring the operation lock and before replacing a pending resume or a
-recovered stream. Stop cancels queued master-volume changes.
+recovered stream. Starting a group or changing latency advances the session
+generation only if the originally observed generation is still current.
+Stop cancels queued master-volume changes.
 Local confirmations get a fresh /info check before an idle start, including
 after cached metadata expires. Switching directly from an active session to
 a local pair requires Stop first. The
