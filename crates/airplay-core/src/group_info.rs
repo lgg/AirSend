@@ -43,7 +43,8 @@ pub fn preferred_ip(device: &Device) -> Option<std::net::IpAddr> {
 
 pub fn same_route(a: &Device, b: &Device) -> bool {
     eligible(a) && eligible(b) && a.id == b.id && a.hardware_id == b.hardware_id
-        && a.model == b.model && a.port == b.port && a.addresses.len() == b.addresses.len()
+        && a.model == b.model && a.port == b.port && a.supports_airplay2 == b.supports_airplay2
+        && a.addresses.len() == b.addresses.len()
         && a.addresses.iter().all(|ip| b.addresses.contains(ip))
         && GROUP_KEYS.iter().all(|key| a.txt.get(*key) == b.txt.get(*key))
         && a.group_id == b.group_id && a.tight_sync_id == b.tight_sync_id

@@ -402,9 +402,11 @@ public sealed partial class MainWindow : Window
                 // An existing single-speaker selection must stay visible until
                 // the user switches to the pair; discovery must not silently
                 // change an active connection or hide its Disconnect action.
+                var pair = new Receiver("stereo:" + group.Key, name, members.Select(r => r.Routes[0]).ToArray(), members);
+                if (!IsCompletePair(pair)) continue;
                 list.RemoveAll(r => members.Contains(r)
                     && (synchronized || (!active.ContainsKey(r.Id) && output?.Id != r.Id)));
-                list.Add(new Receiver("stereo:" + group.Key, name, members.Select(r => r.Routes[0]).ToArray(), members));
+                list.Add(pair);
             }
             foreach (var candidate in stereoCandidates)
             {
@@ -666,6 +668,7 @@ public sealed partial class MainWindow : Window
     {
         "stop_before_local_pair" => L("Detén la reproducción antes de elegir una pareja confirmada.", "Stop playback before choosing a locally confirmed pair."),
         "stereo_topology_too_large" => L("Hay demasiados receptores para verificar la pareja de forma segura.", "Too many receivers to safely verify this pair."),
+        "ambiguous_group_endpoint" => L("Dos receptores anuncian la misma dirección. Actualiza la lista.", "Two receivers advertise the same address. Refresh the list."),
         "stereo_candidate_changed" => L("La topología cambió. Actualiza la lista y vuelve a elegir la pareja.", "The speaker topology changed. Refresh the list and choose the pair again."),
         "incomplete_stereo_pair" => L("Pareja estéreo incompleta.", "Incomplete stereo pair."),
         "stream: authentication" => L("El altavoz rechazó la conexión. Revisa los permisos de AirPlay en Casa.",

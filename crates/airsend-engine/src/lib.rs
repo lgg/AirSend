@@ -148,6 +148,7 @@ pub struct DiscoveryState {
     inner: Mutex<Option<Discovery>>,
     cache: Mutex<HashMap<String, Device>>,
     group_info: Mutex<HashMap<String, GroupObservation>>,
+    topology_revision: std::sync::atomic::AtomicU64,
 }
 
 struct GroupObservation {
@@ -337,16 +338,28 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
         while let Some(event) = rx.recv().await {
             match event {
                 DiscoveryEvent::Resolved(device) => {
-                    if let Ok(mut cache) = app_pump.discovery().cache.lock() {
+                    let state = app_pump.discovery();
+                    if let Ok(mut cache) = state.cache.lock() {
+                        let changed = (cap_core::group_info::eligible(&device)
+                            || cache.get(&device.id).is_some_and(cap_core::group_info::eligible))
+                            && cache.get(&device.id).map_or(true, |old|
+                                !cap_core::group_info::same_route(old,&device));
+                        if changed {
+                            state.topology_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
+                            if let Ok(mut observed) = state.group_info.lock() { observed.remove(&device.id); }
+                        }
                         cache.insert(device.id.clone(), device.clone());
                     }
                     let _ = app_pump.emit("airplay://device", &device);
                 }
                 DiscoveryEvent::Removed(id) => {
-                    if let Ok(mut cache) = app_pump.discovery().cache.lock() {
+                    let state = app_pump.discovery();
+                    if let Ok(mut cache) = state.cache.lock() {
                         if let Some(device) = cache.get_mut(&id) {
                             device.available = false;
                         }
+                        state.topology_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
+                        if let Ok(mut observed) = state.group_info.lock() { observed.remove(&id); }
                     }
                     let _ = app_pump.emit("airplay://device-removed", &id);
                 }
@@ -671,25 +684,12 @@ async fn prepare_stream(
     Ok(active)
 }
 
-async fn prepare_targets(
-    app: AppHandle,
-    targets: &[(String, u16, String, f32)],
-    latency_ms: u32,
-    generation: u64,
-    group_mode: bool,
-) -> Result<ActiveStream, String> {
-    if group_mode {
-        prepare_synchronized_stream(app, targets, latency_ms, generation).await
-    } else {
-        prepare_stream(app, targets, latency_ms, generation).await
-    }
-}
-
 async fn prepare_synchronized_stream(
     app: AppHandle,
     targets: &[(String, u16, String, f32)],
     latency_ms: u32,
     generation: u64,
+    binding: &GroupBinding,
 ) -> Result<ActiveStream, String> {
     if targets.len() != 2 {
         return Err("group_requires_two_receivers".into());
@@ -701,18 +701,7 @@ async fn prepare_synchronized_stream(
     };
     let diagnostics = app.diagnostics().begin(latency_ms, policy);
     let _preparation = diagnostics::PreparationGuard::new(diagnostics.clone());
-    let descriptors = targets
-        .iter()
-        .map(|(ip, port, name, _)| {
-            resolve_descriptor(
-                &app,
-                None,
-                ip.parse().map_err(|_| "invalid_ip")?,
-                *port,
-                name,
-            )
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let descriptors = binding.descriptors(&app, targets)?;
     let volumes = targets.iter().map(|t| t.3).collect::<Vec<_>>();
     let prepared =
         cap_core::streaming::prepare_group_live_stream(descriptors, &volumes, latency_ms, policy)
@@ -860,6 +849,39 @@ impl GroupBinding {
         Ok(routes)
     }
 
+    /// Build protocol descriptors from the exact selected physical identities.
+    /// Never resolve a grouped receiver by IP alone or use an offline peer's
+    /// TXT records. Recheck pair membership immediately before connecting.
+    fn descriptors(&self, app: &AppHandle, targets: &[(String,u16,String,f32)])
+        -> Result<Vec<DeviceDescriptor>,String>
+    {
+        if targets.len() != 2 || self.identities.len() != 2
+            || self.identities[0] == self.identities[1] {
+            return Err("group_requires_two_receivers".into());
+        }
+        let cache = app.discovery().cache.lock().map_err(|e| e.to_string())?;
+        let resolved = app.resolve_stereo_snapshot(cache.values().cloned().collect()).0;
+        let ids = self.route_ids(&resolved)?;
+        let mut result = Vec::new();
+        for (index,(ip,port,_,_)) in targets.iter().enumerate() {
+            let ip: IpAddr = ip.parse().map_err(|_| "invalid_ip")?;
+            let route = resolved.iter().find(|d| d.id == ids[index] && d.available
+                && d.port == *port && d.addresses.contains(&ip))
+                .ok_or("receiver_unavailable")?;
+            if resolved.iter().any(|d| d.available && !d.manual && d.port == *port
+                && d.addresses.contains(&ip) && d.receiver_id() != self.identities[index]) {
+                return Err("ambiguous_group_endpoint".into());
+            }
+            // Use real TXT from the selected route. Local pair IDs are never
+            // protocol metadata. Only current, same-identity peers contribute.
+            let peers: Vec<_> = cache.values().filter(|d| d.available
+                && d.receiver_id() == self.identities[index]).cloned().collect();
+            let raw = cache.get(&route.id).ok_or("receiver_unavailable")?;
+            result.push(raw.descriptor(ip,&peers).map_err(|e| e.to_string())?);
+        }
+        Ok(result)
+    }
+
     fn from_selection(selection: &GroupSelection) -> Self {
         Self { identities: selection.identities.clone(), pair_id: selection.pair_id.clone() }
     }
@@ -901,7 +923,12 @@ async fn restart_targets(app: AppHandle, targets: &[(String,u16,String,f32)],
         current = binding.current_targets(&app, targets)?;
         current.as_slice()
     } else { targets };
-    let mut stream = prepare_targets(app, targets, latency_ms, generation, group_mode).await?;
+    let mut stream = if group_mode {
+        prepare_synchronized_stream(app, targets, latency_ms, generation,
+            binding.ok_or("incomplete_stereo_pair")?).await?
+    } else {
+        prepare_stream(app, targets, latency_ms, generation).await?
+    };
     stream.group_binding = binding.cloned();
     Ok(stream)
 }
@@ -961,6 +988,11 @@ fn group_selection(app: &AppHandle, device_ids: &[String], stereo_pair: bool) ->
             .map(|d| {
                 let ip = cap_core::group_info::preferred_ip(&d)
                     .ok_or_else(|| "receiver_unavailable".to_string())?;
+                if resolved.iter().any(|other| other.available && !other.manual
+                    && other.port == d.port && other.addresses.contains(&ip)
+                    && other.receiver_id() != d.receiver_id()) {
+                    return Err("ambiguous_group_endpoint".into());
+                }
                 let preferences = get_receiver_preferences(app.clone(), d.receiver_id())?;
                 Ok((ip.to_string(), d.port, d.name, preferences.volume))
             })
@@ -991,6 +1023,9 @@ pub(crate) async fn start_group_streaming_checked(
     cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
     if state.standby.lock().unwrap().is_some() {
         return Err("resume_required".into());
+    }
+    if device_ids.len() != 2 || device_ids[0] == device_ids[1] {
+        return Err("group_requires_two_receivers".into());
     }
     let local_expected = stereo_pair && expected_pair.as_deref().is_some_and(|id| id.starts_with("local:"));
     // An expired observation may be refreshed if the native UI supplied the
@@ -1047,7 +1082,7 @@ pub(crate) async fn start_group_streaming_checked(
     let targets = selection.targets;
     state.standby.lock().unwrap().take();
     emit_session(&app, generation, "preparing");
-    let prepared = tokio::select! { biased; _ = token.cancelled() => return Err("session_cancelled".into()), result = prepare_synchronized_stream(app.clone(), &targets, latency_ms, generation) => result };
+    let prepared = tokio::select! { biased; _ = token.cancelled() => return Err("session_cancelled".into()), result = prepare_synchronized_stream(app.clone(), &targets, latency_ms, generation, &binding) => result };
     let mut active = match prepared {
         Ok(value) => value,
         Err(error) => {
@@ -1061,7 +1096,9 @@ pub(crate) async fn start_group_streaming_checked(
     let previous = {
         let mut slot = state.inner.lock().await;
         if state.control.current() != generation {
+            drop(slot);
             active.shutdown();
+            active.stop_outputs().await;
             return Err("session_cancelled".into());
         }
         slot.replace(active)
@@ -1361,9 +1398,13 @@ fn pump_loop(
 }
 
 pub async fn stop_streaming(app: AppHandle, state: &StreamingState) -> Result<(), String> {
-    state.control.cancel();
+    // Cancel preparation before waiting for its operation guard. A newer
+    // request must not be stopped by an older queued Stop.
+    let generation = state.control.begin().generation;
+    let _operation = state.operation.lock().await;
+    if state.control.current() != generation { return Ok(()); }
     state.standby.lock().unwrap().take();
-    emit_session(&app, state.control.current(), "disconnected");
+    emit_session(&app, generation, "disconnected");
     let active = state.inner.lock().await.take();
     if let Some(mut active) = active {
         active.shutdown();
@@ -1373,11 +1414,15 @@ pub async fn stop_streaming(app: AppHandle, state: &StreamingState) -> Result<()
 }
 
 pub async fn remove_streaming(ip: String, port: u16, state: &StreamingState) -> Result<(), String> {
+    let _operation = state.operation.lock().await;
     let mut slot = state.inner.lock().await;
     let Some(active) = slot.as_mut() else {
         return Ok(());
     };
     if active.group_mode {
+        if !active.outputs.contains_key(&output_key(&ip,port)) {
+            return Err("receiver_not_streaming".into());
+        }
         let mut group = slot.take().unwrap();
         drop(slot);
         state.control.cancel();
@@ -2405,7 +2450,11 @@ impl AppHandle {
     // survives a network await, and every response is checked against its source.
     async fn refresh_homepod_group_metadata_locked(&self, force: bool) -> Result<bool, String> {
         let state = self.discovery();
-        let raw: Vec<_> = state.cache.lock().map_err(|e| e.to_string())?.values().cloned().collect();
+        let (raw, revision) = {
+            let cache = state.cache.lock().map_err(|e| e.to_string())?;
+            (cache.values().cloned().collect::<Vec<_>>(),
+                state.topology_revision.load(std::sync::atomic::Ordering::Acquire))
+        };
         let due = {
             let cached = state.group_info.lock().map_err(|e| e.to_string())?;
             let mut due = raw.iter().filter(|d| cap_core::group_info::eligible(d)
@@ -2432,7 +2481,7 @@ impl AppHandle {
                 let d = route.clone();
                 tasks.spawn(async move {
                     let info = cap_core::group_info::probe(&d).await;
-                    (d, info)
+                    (d, Instant::now(), info)
                 });
             }
             while let Some(result) = tasks.join_next().await {
@@ -2441,18 +2490,25 @@ impl AppHandle {
         }
         let cache = state.cache.lock().map_err(|e| e.to_string())?;
         let mut cached = state.group_info.lock().map_err(|e| e.to_string())?;
+        if state.topology_revision.load(std::sync::atomic::Ordering::Acquire) != revision {
+            // Discard the whole pass rather than mixing pre/post-change observations.
+            let changed = !cached.is_empty();
+            cached.clear();
+            if force { return Err("stereo_candidate_changed".into()); }
+            return Ok(changed);
+        }
         let old_len = cached.len();
         // A cancelled or failed task must not leave an old observation
         // masquerading as part of this forced refresh.
         cached.retain(|id,o| cache.get(id).is_some_and(|d| cap_core::group_info::same_route(&o.route,d))
-            && (!force || observations.iter().any(|(d,_)| &d.id == id)));
+            && (!force || observations.iter().any(|(d,_,_)| &d.id == id)));
         let mut changed = old_len != cached.len();
-        for (route, info) in observations {
+        for (route, at, info) in observations {
             if !cache.get(&route.id).is_some_and(|d| cap_core::group_info::same_route(&route,d)) {
                 continue;
             }
             changed |= cached.get(&route.id).map_or(true, |o| o.info != info || o.at.elapsed() > GROUP_INFO_MAX_AGE);
-            cached.insert(route.id.clone(), GroupObservation {route,at:Instant::now(),info});
+            cached.insert(route.id.clone(), GroupObservation {route,at,info});
         }
         Ok(changed)
     }
@@ -2581,6 +2637,26 @@ mod group_binding_tests {
             cache.get_mut(&renamed.id).unwrap().tight_sync_id=Some(OTHER.into());
         }
         assert!(binding.current_targets(&app,&old).is_err());
+    }
+    #[test]
+    fn descriptor_lookup_rejects_another_receiver_claiming_the_same_endpoint() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let a=route("020000000001","a","192.0.2.1",PAIR);
+        let b=route("020000000002","b","192.0.2.2",PAIR);
+        let ids=vec![a.id.clone(),b.id.clone()];
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            for d in [a,b] { cache.insert(d.id.clone(),d); }
+        }
+        let selection=group_selection(&app,&ids,true).unwrap();
+        let binding=GroupBinding::from_selection(&selection);
+        let descriptors=binding.descriptors(&app,&selection.targets).unwrap();
+        assert_eq!(descriptors[0].mac.as_deref(),Some("020000000001"));
+        let third=route("020000000003","c","192.0.2.1",OTHER);
+        app.discovery().cache.lock().unwrap().insert(third.id.clone(),third);
+        assert!(binding.descriptors(&app,&selection.targets).is_err());
+        assert!(group_selection(&app,&ids,true).is_err());
     }
     #[test]
     fn duplicate_group_endpoint_is_rejected_even_for_synchronized_test() {

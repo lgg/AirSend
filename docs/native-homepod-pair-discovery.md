@@ -44,6 +44,10 @@ periodic /info polling for group candidates is skipped. Confirming a pair
 does not start playback; select the new card and use the existing Send action.
 An active or selected individual remains visible until explicitly switched.
 The group is revalidated against live identities and routes at start.
+Descriptor construction checks the bound physical identity, current route and
+endpoint uniqueness again; no group connection uses an IP-only descriptor
+lookup. A third group claim sharing the leading UUID also blocks the fallback.
+Network topology changes invalidate in-flight /info observations.
 Local confirmations get a fresh /info check before an idle start, including
 after cached metadata expires. Switching directly from an active session to
 a local pair requires Stop first. The

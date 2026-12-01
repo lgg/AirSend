@@ -419,9 +419,15 @@ public sealed partial class MainWindow
     private void ApplyGroupRoutes(JsonElement status)
     {
         if (!status.TryGetProperty("group_routes", out var routes) || routes.ValueKind != JsonValueKind.Array) return;
-        var current = routes.EnumerateArray().ToDictionary(r => r.GetProperty("receiver_id").GetString()!,
-            r => (Ip: r.GetProperty("ip").GetString()!, Port: r.GetProperty("port").GetInt32()));
-        if (current.Count != 2) return;
+        var endpoints = routes.EnumerateArray().ToArray();
+        if (endpoints.Length != 2) return;
+        var current = new Dictionary<string, (string Ip, int Port)>();
+        foreach (var endpoint in endpoints)
+        {
+            var id = endpoint.GetProperty("receiver_id").GetString();
+            var ip = endpoint.GetProperty("ip").GetString();
+            if (id is null || ip is null || !current.TryAdd(id,(ip, endpoint.GetProperty("port").GetInt32()))) return;
+        }
         active.Clear();
         foreach (var (id, route) in current) active[id] = route;
         connectedRoute = current.Values.First();

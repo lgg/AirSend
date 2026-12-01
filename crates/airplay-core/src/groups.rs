@@ -114,9 +114,14 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
             || leader.txt.contains_key("pgid") || leader.tight_sync_id.is_some()
             || leader.addresses.is_empty() { continue; }
         let Some((root, gid)) = leader.group_id.as_deref().and_then(compound_gid) else { continue; };
+        // A third route may advertise only the leading UUID or a different
+        // suffix while transitioning. Do not ignore that ambiguous claim.
+        let claims_root = |value: &str| compound_gid(value).map(|(r,_)| r)
+            .or_else(|| uuid::Uuid::parse_str(value).ok().map(|u| u.to_string()))
+            .is_some_and(|r| r == root);
         let matching: Vec<_> = physical.iter().filter(|(_, paths)| paths.iter().any(|d|
-            d.group_id.as_deref().and_then(compound_gid).is_some_and(|(_, g)| g == gid)
-            || d.txt.get("pgid").and_then(|v| compound_gid(v)).is_some_and(|(_, g)| g == gid)
+            d.group_id.as_deref().is_some_and(claims_root)
+            || d.txt.get("pgid").is_some_and(|v| claims_root(v))
         )).collect();
         if matching.len() != 2 { continue; }
         let leader_id = leader.receiver_id();
@@ -131,6 +136,12 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
             || member.txt.get("pgid").and_then(|v| compound_gid(v)).map_or(true, |(_, g)| g != gid)
         { continue; }
         let member_id = member.receiver_id();
+        if devices.iter().any(|d| live(d) && d.receiver_id() != leader_id
+            && d.receiver_id() != member_id
+            && (d.group_id.as_deref().is_some_and(claims_root)
+                || d.txt.get("pgid").is_some_and(|v| claims_root(v)))) {
+            continue;
+        }
         // Another live route with explicit stereo metadata takes precedence.
         if devices.iter().any(|d| live(d) && d.tight_sync_id.is_some()
             && (d.receiver_id() == leader_id || d.receiver_id() == member_id)) { continue; }
@@ -245,6 +256,12 @@ mod tests {
         assert!(stereo_candidates(&members(ROOT)).is_empty());
         let mut d = members(GID);
         d.push(speaker("001122334477",GID,false));
+        assert!(stereo_candidates(&d).is_empty());
+        let mut d=members(GID);
+        d.push(speaker("001122334477",ROOT,false));
+        assert!(stereo_candidates(&d).is_empty());
+        let mut d=members(GID);
+        d.push(speaker("001122334477",ROTATED,false));
         assert!(stereo_candidates(&d).is_empty());
         let mut d = members(GID);
         d[1].txt.insert("psgtp".into(),"1".into());
