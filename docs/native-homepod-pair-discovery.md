@@ -42,7 +42,10 @@ automatic solution requires additional trustworthy
 ## Playback
 
 The grouping toggle is saved locally and defaults to enabled. While disabled,
-periodic /info polling for group candidates is skipped. Confirming a pair
+periodic /info polling for group candidates is skipped. An ordinary stream
+start or Stop invalidates an in-flight optional background probe so that a
+slow HomePod does not hold the streaming-operation lock until its timeout.
+Forced validation before local pair playback remains unchanged. Confirming a pair
 does not start playback; select the new card and use the existing Send action.
 An active or selected individual remains visible until explicitly switched.
 The group is revalidated against live identities and routes at start.

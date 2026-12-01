@@ -2603,11 +2603,24 @@ impl AppHandle {
     /// Refresh only known HomePod routes while no stream or start/stop operation is active.
     /// No IP scanning, authentication, playback or raw response logging.
     pub async fn refresh_homepod_group_metadata(&self) -> Result<bool, String> {
-        let Ok(_operation) = self.streaming().operation.try_lock() else { return Ok(false); };
-        if self.streaming().inner.try_lock().map_or(true, |s| s.is_some()) {
+        let streaming = self.streaming();
+        let generation = streaming.control.current();
+        let Ok(_operation) = streaming.operation.try_lock() else { return Ok(false); };
+        if streaming.control.current() != generation
+            || streaming.inner.try_lock().map_or(true, |s| s.is_some()) {
             return Ok(false);
         }
-        self.refresh_homepod_group_metadata_locked(false).await
+        // An optional idle probe must not delay an ordinary stream start or
+        // Stop until an unrelated HomePod's network timeout expires. These
+        // commands publish a new generation before waiting for operation.
+        // Dropping the probe future aborts its JoinSet; no partial observation
+        // pass is committed. Forced validation of a confirmed pair is unchanged.
+        let mut token = streaming.control.subscribe(generation);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Ok(false),
+            result = self.refresh_homepod_group_metadata_locked(false) => result,
+        }
     }
 
     // The caller holds the stream-operation lock. No synchronous cache guard
@@ -2788,6 +2801,27 @@ mod group_binding_tests {
             ]));
         d.supports_airplay2=true;
         d
+    }
+    #[tokio::test]
+    async fn stop_cancels_stalled_background_group_probe_without_waiting_for_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = route("020000000001", "a", "127.0.0.1", PAIR);
+        device.port = listener.local_addr().unwrap().port();
+        app.discovery().cache.lock().unwrap().insert(device.id.clone(), device);
+        let background = app.clone();
+        let task = tokio::spawn(async move {
+            background.refresh_homepod_group_metadata().await
+        });
+        // Keep the connection open without answering /info. Stop must finish
+        // well before the probe's four-second deadline, even with no stream.
+        let (_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stop_streaming(app.clone(), app.streaming()))
+            .await.expect("Stop waited for the background RTSP timeout").unwrap();
+        assert!(!task.await.unwrap().unwrap());
+        assert!(app.discovery().group_info.lock().unwrap().is_empty());
     }
     #[test]
     fn recovery_uses_physical_identity_and_keeps_volumes_not_old_endpoints() {
