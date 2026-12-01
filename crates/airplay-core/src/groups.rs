@@ -136,9 +136,11 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         let Some((root, gid)) = leader.group_id.as_deref().and_then(compound_gid) else { continue; };
         // A third route may advertise only the leading UUID or a different
         // suffix while transitioning. Do not ignore that ambiguous claim.
-        let claims_root = |value: &str| compound_gid(value).map(|(r,_)| r)
-            .or_else(|| uuid::Uuid::parse_str(value).ok().map(|u| u.to_string()))
-            .is_some_and(|r| r == root);
+        // A recognizable leading UUID is sufficient to block an ambiguous
+        // third claim, even when its suffix is malformed. Accepting a member
+        // still requires a fully valid and matching compound ID below.
+        let claims_root = |value: &str| value.split('+').next()
+            .and_then(valid_uuid).is_some_and(|r| r == root);
         let matching: Vec<_> = physical.iter().filter(|(_, paths)| paths.iter().any(|d|
             d.group_id.as_deref().is_some_and(claims_root)
             || d.txt.get("pgid").is_some_and(|v| claims_root(v))
@@ -313,6 +315,20 @@ mod tests {
         d.push(duplicate);
         assert!(stereo_candidates(&d).is_empty());
     }
+    #[test]
+    fn malformed_third_group_claim_blocks_local_pair() {
+        for claim in [format!("{ROOT}+malformed"), format!(" {ROOT} +1+"), format!("{ROOT}+{ROOT}")] {
+            let mut d = members(GID);
+            d.push(speaker("001122334477", &claim, false));
+            assert!(stereo_candidates(&d).is_empty(), "accepted {claim}");
+            let mut d = members(GID);
+            let mut third = speaker("001122334477", "unrelated", true);
+            third.txt.insert("pgid".into(), claim);
+            d.push(third);
+            assert!(stereo_candidates(&d).is_empty());
+        }
+    }
+
     #[test]
     fn missing_observations_cannot_create_pairs_or_hide_third_member_claims() {
         let mut d=members(GID);

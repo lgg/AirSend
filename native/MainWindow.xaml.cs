@@ -866,7 +866,11 @@ public sealed partial class MainWindow : Window
         if (!await Ask(L("¿Olvidar la confirmación local?", "Forget the local Home pair confirmation?"))) return;
         await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["stereo:".Length..], enabled = false });
         if (output?.Id == receiver.Id) { output = null; connectedRoute = null; }
+        var previousRevision = deviceRevision;
         await ReadDevices();
+        // A retained unavailable pair may exist only in the UI. Forgetting it
+        // does not necessarily change the engine's discovery revision.
+        if (deviceRevision == previousRevision) RenderReceivers();
     });
 
     private async void OnForgetAllStereoPairs(object sender, RoutedEventArgs args) => await Run(async () =>
@@ -877,7 +881,9 @@ public sealed partial class MainWindow : Window
         await NativeEngine.Invoke(new { command = "forget_all_homepod_pairs" });
         if (output?.Id.StartsWith("stereo:local:", StringComparison.Ordinal) == true)
         { output = null; connectedRoute = null; }
+        var previousRevision = deviceRevision;
         await ReadDevices();
+        if (deviceRevision == previousRevision) RenderReceivers();
     });
 
     private async Task<bool> Ask(string title) => await new ContentDialog

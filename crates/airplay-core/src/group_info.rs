@@ -150,8 +150,20 @@ async fn request_info(addr: SocketAddr) -> Option<GroupInfo> {
         return None;
     }
     let mut length = None;
+    let mut cseq_seen = false;
     for line in lines {
         let (key, value) = line.split_once(':')?;
+        // A field name is a nonempty ASCII token. Reject whitespace before
+        // the colon and folded lines rather than silently ignoring a second
+        // Content-Length or an alternate framing header.
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()
+            || b"!#$%&'*+-.^`_|~".contains(&b)) {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("CSeq") {
+            if cseq_seen || value.trim() != "1" { return None; }
+            cseq_seen = true;
+        }
         if key.eq_ignore_ascii_case("Transfer-Encoding") {
             // This small read-only RTSP client deliberately supports only a
             // single bounded Content-Length body, never alternate framing.
@@ -159,7 +171,9 @@ async fn request_info(addr: SocketAddr) -> Option<GroupInfo> {
         }
         if key.eq_ignore_ascii_case("Content-Length") {
             if length.is_some() { return None; }
-            length = Some(value.trim().parse::<usize>().ok()?);
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            length = Some(value.parse::<usize>().ok()?);
         }
     }
     let length = length?;
@@ -268,6 +282,27 @@ mod tests {
                 socket.write_all(&response).await.unwrap();
             });
             assert!(probe(&device(port)).await.is_none());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_header_framing_is_rejected_even_with_a_valid_plist() {
+        let body = plist_body(&["deviceid=02:00:00:00:00:01", "model=AudioAccessory5,1", "gid=example"]);
+        for extra in ["Content-Length : 10\r\n", "Transfer-Encoding : chunked\r\n",
+            " Transfer-Encoding: chunked\r\n", "CSeq: 2\r\n", "CSeq: 1\r\nCSeq: 1\r\n",
+            "Bad Header: value\r\n", ": value\r\n"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut response = format!("RTSP/1.0 200 OK\r\nContent-Length: {}\r\n{extra}\r\n", body.len()).into_bytes();
+            response.extend_from_slice(&body);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; REQUEST.len()];
+                socket.read_exact(&mut request).await.unwrap();
+                socket.write_all(&response).await.unwrap();
+            });
+            assert!(probe(&device(port)).await.is_none(), "accepted {extra:?}");
             server.await.unwrap();
         }
     }
