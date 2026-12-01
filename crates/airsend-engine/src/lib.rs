@@ -2395,13 +2395,27 @@ pub async fn set_receiver_volume(
     volume: f32,
     state: &StreamingState,
 ) -> Result<f32, String> {
+    set_receiver_volume_checked(app,ip,port,volume,state,None,None).await
+}
+
+pub(crate) async fn set_receiver_volume_checked(
+    app: AppHandle, ip: String, port: u16, volume: f32, state: &StreamingState,
+    expected_generation: Option<u64>, expected_receiver: Option<String>,
+) -> Result<f32,String> {
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err("invalid_volume".into());
     }
     let mut slot = state.inner.lock().await;
     let active = slot.as_mut().ok_or("receiver_not_streaming")?;
+    if expected_generation.is_some_and(|g| g != state.control.current()
+        || g != active.generation.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err("session_cancelled".into());
+    }
     let key = output_key(&ip,port);
     let bound = active.bound_receiver_id(&key);
+    if active.group_mode && expected_receiver.as_ref().is_some_and(|id| bound.as_ref() != Some(id)) {
+        return Err("receiver_not_streaming".into());
+    }
     if active.group_mode && bound.is_none() {
         return Err("receiver_not_streaming".into());
     }

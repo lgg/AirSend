@@ -48,6 +48,10 @@ Descriptor construction checks the bound physical identity, current route and
 endpoint uniqueness again; no group connection uses an IP-only descriptor
 lookup. A third group claim sharing the leading UUID also blocks the fallback.
 Network topology changes invalidate in-flight /info observations.
+The RTSP reader rejects non-200, ambiguous framing, oversized and truncated
+responses. Delayed individual-volume events carry the original session
+generation and physical receiver identity, so a stale slider cannot change
+a replacement group's volume.
 Local confirmations get a fresh /info check before an idle start, including
 after cached metadata expires. Switching directly from an active session to
 a local pair requires Stop first. The

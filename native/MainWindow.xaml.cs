@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
     private bool quitRequested;
     private bool recovering;
     private bool refreshing;
+    private ulong uiOperationEpoch;
     private bool initialized;
     private ulong? deviceRevision;
     private Receiver[] receivers = Array.Empty<Receiver>();
@@ -180,7 +181,7 @@ public sealed partial class MainWindow : Window
 
     private void UpdateRefreshTimer()
     {
-        if (!quitting && !refreshing && (AppWindow.IsVisible || active.Count != 0))
+        if (!quitting && !refreshing && (AppWindow.IsVisible || active.Count != 0 || recovering || pendingResume is not null))
             refresh.Start();
         else
             refresh.Stop();
@@ -191,6 +192,7 @@ public sealed partial class MainWindow : Window
         if (quitting) return;
         if (busy) { quitRequested = true; return; }
         quitting = true;
+        uiOperationEpoch++;
         refresh.Stop();
         volumeDelay.Stop();
         try { await NativeEngine.Invoke(new { command = "shutdown" }); }
@@ -252,6 +254,7 @@ public sealed partial class MainWindow : Window
     {
         if (busy || quitting) return;
         busy = true;
+        uiOperationEpoch++;
         UpdateControls();
         try { await work(); }
         catch (Exception error) when (cancelRequested && error.Message == "session_cancelled") { }
@@ -338,7 +341,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnRefresh(object? sender, object args)
     {
-        if (busy || quitting || (!AppWindow.IsVisible && active.Count == 0)) return;
+        if (busy || quitting || (!AppWindow.IsVisible && active.Count == 0 && !recovering && pendingResume is null)) return;
         refresh.Stop();
         refreshing = true;
         try
@@ -616,6 +619,7 @@ public sealed partial class MainWindow : Window
 
     private async Task Stop()
     {
+        uiOperationEpoch++;
         await NativeEngine.Invoke(new { command = "stop_streaming" });
         await NativeEngine.Invoke(new { command = "disconnect_device" });
         active.Clear();

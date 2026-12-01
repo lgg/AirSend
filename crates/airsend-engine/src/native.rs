@@ -226,12 +226,14 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
         ),
         "get_receiver_volumes" => serialize(crate::get_receiver_volumes(app.streaming()).await?),
         "set_receiver_volume" => serialize(
-            crate::set_receiver_volume(
+            crate::set_receiver_volume_checked(
                 app.clone(),
                 argument::<String>(&mut request, "ip")?,
                 argument::<u16>(&mut request, "port")?,
                 argument::<f32>(&mut request, "volume")?,
                 app.streaming(),
+                argument::<Option<u64>>(&mut request, "expected_generation")?,
+                argument::<Option<String>>(&mut request, "expected_receiver")?,
             )
             .await?,
         ),

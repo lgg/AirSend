@@ -366,16 +366,20 @@ public sealed partial class MainWindow
 
     private async Task ReadSession()
     {
+        var epoch = uiOperationEpoch;
         var status = await NativeEngine.Invoke(new { command = "get_session_status" });
-        if (busy || quitting) return;
+        if (busy || quitting || epoch != uiOperationEpoch) return;
+        var failure = await NativeEngine.Invoke(new { command = "take_error" });
+        if (busy || quitting || epoch != uiOperationEpoch) return;
         SetMuteStatus(status.GetProperty("mute_status").GetString());
         SetAppCaptureWaiting(status.TryGetProperty("source_waiting", out var waiting) && waiting.GetBoolean());
-        var failure = await NativeEngine.Invoke(new { command = "take_error" });
         if (failure.ValueKind == JsonValueKind.Object &&
             failure.GetProperty("generation").GetUInt64() == status.GetProperty("generation").GetUInt64())
         {
             active.Clear();
             synchronized = recovering = false;
+            pendingResume = null;
+            standbyRoutes = null;
             ReceiverVolumes.Children.Clear();
             receiverVolumeSignature = null;
             Status.Text = L("Se interrumpió la reproducción: ", "Playback was interrupted: ") + failure.GetProperty("code").GetString();
@@ -398,6 +402,17 @@ public sealed partial class MainWindow
             recovering = false;
             return;
         }
+        if (phase == "disconnected")
+        {
+            active.Clear();
+            synchronized = recovering = false;
+            pendingResume = null;
+            standbyRoutes = null;
+            ReceiverVolumes.Children.Clear();
+            receiverVolumeSignature = null;
+            RenderReceivers();
+            return;
+        }
         recovering = phase == "recovering";
         if (recovering)
         {
@@ -411,7 +426,7 @@ public sealed partial class MainWindow
             if (AppWindow.IsVisible && Environment.TickCount64 >= refreshVolumesAt)
             {
                 refreshVolumesAt = Environment.TickCount64 + 3000;
-                await ReadReceiverVolumes();
+                await ReadReceiverVolumes(status.GetProperty("generation").GetUInt64(), epoch);
             }
         }
     }
@@ -434,11 +449,11 @@ public sealed partial class MainWindow
         synchronized = true;
     }
 
-    private async Task ReadReceiverVolumes()
+    private async Task ReadReceiverVolumes(ulong generation, ulong epoch)
     {
         var value = await NativeEngine.Invoke(new { command = "get_receiver_volumes" });
-        var signature = value.GetRawText();
-        if (busy || active.Count == 0 || signature == receiverVolumeSignature) return;
+        var signature = generation.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + value.GetRawText();
+        if (busy || quitting || epoch != uiOperationEpoch || active.Count == 0 || signature == receiverVolumeSignature) return;
         if (FocusManager.GetFocusedElement(Root.XamlRoot) is Slider focused && ReceiverVolumes.Children.Contains(focused)) return;
         receiverVolumeSignature = signature;
         ReceiverVolumes.Children.Clear();
@@ -447,7 +462,9 @@ public sealed partial class MainWindow
         {
             var ip = item.GetProperty("ip").GetString()!;
             var port = item.GetProperty("port").GetInt32();
-            var label = discovered.FirstOrDefault(route => route.Port == port && route.Addresses.Contains(ip))?.Label
+            var receiverId = active.FirstOrDefault(r => r.Value == (ip,port)).Key;
+            var label = discovered.FirstOrDefault(route => route.Group == receiverId)?.Label
+                ?? discovered.FirstOrDefault(route => route.Port == port && route.Addresses.Contains(ip))?.Label
                 ?? $"{ip}:{port}";
             var readable = item.GetProperty("readable").GetBoolean();
             var slider = new Slider
@@ -460,12 +477,17 @@ public sealed partial class MainWindow
             timer.Tick += async (_, _) =>
             {
                 timer.Stop();
-                if (active.Count == 0 || quitting) return;
+                if (active.Count == 0 || quitting || busy || epoch != uiOperationEpoch
+                    || !ReceiverVolumes.Children.Contains(slider) || receiverId is null
+                    || !active.TryGetValue(receiverId,out var route) || route != (ip,port)) return;
                 try
                 {
-                    await NativeEngine.Invoke(new { command = "set_receiver_volume", ip, port, volume = slider.Value / 100 });
+                    await NativeEngine.Invoke(new { command = "set_receiver_volume", ip, port,
+                        volume = slider.Value / 100, expected_generation = generation,
+                        expected_receiver = receiverId });
                 }
-                catch (Exception error) { Status.Text = error.Message; }
+                catch (InvalidOperationException error) when (error.Message is "session_cancelled" or "receiver_not_streaming") { }
+                catch (Exception error) { if (epoch == uiOperationEpoch && !quitting) Status.Text = error.Message; }
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slider, L("Volumen de ", "Volume for ") + label);
             slider.ValueChanged += (_, _) => { timer.Stop(); timer.Start(); };

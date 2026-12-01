@@ -140,6 +140,11 @@ async fn request_info(addr: SocketAddr) -> Option<GroupInfo> {
     let mut length = None;
     for line in lines {
         let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case("Transfer-Encoding") {
+            // This small read-only RTSP client deliberately supports only a
+            // single bounded Content-Length body, never alternate framing.
+            return None;
+        }
         if key.eq_ignore_ascii_case("Content-Length") {
             if length.is_some() { return None; }
             length = Some(value.trim().parse::<usize>().ok()?);
@@ -212,6 +217,64 @@ mod tests {
             "gid=A","GID=B"])).is_none());
         assert!(decode_info(&plist_body(&["deviceid=02:00:00:00:00:01","model=AppleTV1,1"])).is_none());
         assert!(decode_info(b"truncated").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_failed_malformed_oversized_and_truncated_info_responses() {
+        let responses: &[&[u8]] = &[
+            b"RTSP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            b"RTSP/1.0 200 OK\r\n\r\n",
+            b"RTSP/1.0 200 OK\r\nContent-Length: 999999999\r\n\r\n",
+            b"RTSP/1.0 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+            b"RTSP/1.0 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+            b"RTSP/1.0 200 OK\r\nContent-Length: 50\r\n\r\nshort",
+            b"RTSP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"RTSP/1.0 200 OK\r\nContent-Length: -1\r\n\r\n",
+        ];
+        for response in responses {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port=listener.local_addr().unwrap().port();
+            let response=response.to_vec();
+            let server=tokio::spawn(async move {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let mut request=vec![0;REQUEST.len()];
+                socket.read_exact(&mut request).await.unwrap();
+                socket.write_all(&response).await.unwrap();
+            });
+            assert!(probe(&device(port)).await.is_none());
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn address_preference_is_stable_and_changed_routes_invalidate_observations() {
+        let mut a=device(7000);
+        a.addresses=vec!["192.0.2.20".parse().unwrap(),"192.0.2.10".parse().unwrap(),
+            "2001:db8::1".parse().unwrap()];
+        let mut b=a.clone();
+        b.addresses.reverse();
+        assert_eq!(preferred_ip(&a),preferred_ip(&b));
+        assert_eq!(preferred_ip(&a),Some("192.0.2.10".parse().unwrap()));
+        assert!(same_route(&a,&b));
+        b.port=7001;
+        assert!(!same_route(&a,&b));
+        b=a.clone();
+        b.available=false;
+        assert!(!same_route(&a,&b));
+        b=a.clone();
+        b.txt.insert("pgid".into(),"new-parent".into());
+        assert!(!same_route(&a,&b));
+    }
+
+    #[test]
+    fn malformed_txt_length_and_identity_mismatch_are_not_accepted() {
+        let mut dict=plist::Dictionary::new();
+        dict.insert("txtAirPlay".into(),plist::Value::Data(vec![9,b'a',b'=']));
+        let mut bytes=Vec::new();
+        plist::to_writer_binary(&mut bytes,&dict).unwrap();
+        assert!(decode_info(&bytes).is_none());
+        let info=decode_info(&plist_body(&["deviceid=02:00:00:00:00:02","model=AudioAccessory5,1","gid=example"])).unwrap();
+        assert!(!info.matches(&device(7000)));
     }
 
     #[tokio::test]
