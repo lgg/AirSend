@@ -28,6 +28,7 @@ use cap_core::{
 
 static RECEIVER_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 const KEY_LAST_DEVICE: &str = "last_device";
+const KEY_LAST_STEREO_PAIR: &str = "last_stereo_pair";
 const KEY_VOLUME: &str = "volume";
 const KEY_LATENCY: &str = "latency";
 const KEY_MULTI_DEVICE: &str = "multi_device";
@@ -1105,6 +1106,9 @@ pub(crate) async fn start_group_streaming_checked(
             return Err(error);
         }
     };
+    let selected_pair = binding.pair_id.as_ref().map(|id| LastStereoPair {
+        pair_id:id.clone(),member_ids:binding.identities.clone()
+    });
     active.group_binding = Some(binding);
     let info = active.target_order.iter().filter_map(|key| active.outputs.get(key))
         .map(|o| o.info(44100, 2)).collect();
@@ -1127,6 +1131,15 @@ pub(crate) async fn start_group_streaming_checked(
     }
     start_session_monitor(app.clone(), generation);
     emit_session(&app, generation, "streaming");
+    // Only the native caller uses this saved pair selection. A persistence
+    // failure must not report a successful audio start as a failed stream.
+    if expected_pair.is_some() && state.control.current()==generation {
+        if let Some(selected)=selected_pair {
+            if persist_last_stereo_pair(&app,selected).is_err() {
+                tracing::warn!("could not save last stereo selection");
+            }
+        }
+    }
     Ok(info)
 }
 
@@ -1876,12 +1889,42 @@ pub fn patch_receiver_preferences(
 // El plugin maneja serialización JSON, escritura atómica y carga lazy.
 
 pub fn save_last_device(app: AppHandle, ip: String, port: u16, name: String) -> Result<(), String> {
-    let store = app.store();
     let dev = LastDevice { ip, port, name };
-    store.set(
-        KEY_LAST_DEVICE,
-        serde_json::to_value(&dev).map_err(|e| e.to_string())?,
-    )
+    let value = serde_json::to_value(&dev).map_err(|e| e.to_string())?;
+    app.store().update(|values| {
+        values.remove(KEY_LAST_STEREO_PAIR);
+        values.insert(KEY_LAST_DEVICE.into(),value);
+    })
+}
+
+/// Selection persistence is separate from auto-reconnect and never starts
+/// audio. Restore only a complete pair with the exact two physical members.
+#[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
+pub(crate) struct LastStereoPair {
+    pair_id: String,
+    member_ids: Vec<String>,
+}
+
+fn persist_last_stereo_pair(app: &AppHandle, selection: LastStereoPair) -> Result<(),String> {
+    let value=serde_json::to_value(selection).map_err(|e| e.to_string())?;
+    app.store().update(|values| {
+        values.remove(KEY_LAST_DEVICE);
+        values.insert(KEY_LAST_STEREO_PAIR.into(),value);
+    })
+}
+
+pub(crate) fn get_last_stereo_pair(app: &AppHandle) -> Result<Option<LastStereoPair>,String> {
+    app.store().get(KEY_LAST_STEREO_PAIR).map(serde_json::from_value)
+        .transpose().map_err(|e| e.to_string())
+}
+
+pub(crate) async fn save_last_stereo_pair(app: &AppHandle, device_ids: Vec<String>, pair_id: String) -> Result<(),String> {
+    let _operation=app.streaming().operation.lock().await;
+    let selection=group_selection(app,&device_ids,true)?;
+    if selection.pair_id.as_deref()!=Some(pair_id.as_str()) {
+        return Err("stereo_candidate_changed".into());
+    }
+    persist_last_stereo_pair(app,LastStereoPair {pair_id,member_ids:selection.identities})
 }
 
 pub fn get_last_device(app: AppHandle) -> Result<Option<LastDevice>, String> {
@@ -1896,9 +1939,10 @@ pub fn get_last_device(app: AppHandle) -> Result<Option<LastDevice>, String> {
 }
 
 pub fn clear_last_device(app: AppHandle) -> Result<(), String> {
-    let store = app.store();
-    store.delete(KEY_LAST_DEVICE)?;
-    Ok(())
+    app.store().update(|values| {
+        values.remove(KEY_LAST_DEVICE);
+        values.remove(KEY_LAST_STEREO_PAIR);
+    })
 }
 
 pub fn save_volume(app: AppHandle, volume: f32) -> Result<(), String> {
@@ -2601,7 +2645,13 @@ impl AppHandle {
         if self.streaming().inner.lock().await.is_some() || self.streaming().standby.lock().unwrap().is_some() {
             return Err("receiver_in_use".into());
         }
-        self.store().delete_prefix("confirmed_homepod_pair:")
+        self.store().update(|values| {
+            values.retain(|key,_| !key.starts_with("confirmed_homepod_pair:"));
+            if values.get(KEY_LAST_STEREO_PAIR).and_then(|v| v.get("pair_id"))
+                .and_then(|v| v.as_str()).is_some_and(|id| id.starts_with("local:")) {
+                values.remove(KEY_LAST_STEREO_PAIR);
+            }
+        })
     }
 
     pub async fn confirm_homepod_pair(&self, id: String, enabled: bool) -> Result<(), String> {
@@ -2626,7 +2676,13 @@ impl AppHandle {
             }
             self.store().set(key, serde_json::Value::Bool(true))
         } else {
-            self.store().delete(&key)
+            self.store().update(|values| {
+                values.remove(&key);
+                if values.get(KEY_LAST_STEREO_PAIR).and_then(|v| v.get("pair_id"))
+                    .and_then(|v| v.as_str())==Some(id.as_str()) {
+                    values.remove(KEY_LAST_STEREO_PAIR);
+                }
+            })
         }
     }
 }
@@ -2727,6 +2783,33 @@ mod group_binding_tests {
         }
         assert!(save_idle_pair_volume(app.clone(),ids,OTHER.into(),0.8).await.is_err());
         assert_eq!(get_receiver_preferences(app.clone(),format!("stereo:{PAIR}")).unwrap().volume,0.42);
+    }
+    #[tokio::test]
+    async fn stereo_selection_persists_physical_members_and_is_mutually_exclusive_with_single() {
+        let directory=tempfile::tempdir().unwrap();
+        let app=AppHandle::new(directory.path().into(),|_,_|{}).unwrap();
+        let a=route("020000000001","a","192.0.2.1",PAIR);
+        let b=route("020000000002","b","192.0.2.2",PAIR);
+        let ids=vec![a.id.clone(),b.id.clone()];
+        let receivers=vec![a.receiver_id(),b.receiver_id()];
+        {
+            let mut cache=app.discovery().cache.lock().unwrap();
+            for d in [a,b] { cache.insert(d.id.clone(),d); }
+        }
+        save_last_device(app.clone(),"192.0.2.3".into(),7000,"Example".into()).unwrap();
+        save_last_stereo_pair(&app,ids.clone(),PAIR.into()).await.unwrap();
+        assert!(get_last_device(app.clone()).unwrap().is_none());
+        let saved=get_last_stereo_pair(&app).unwrap().unwrap();
+        assert_eq!(saved.pair_id,PAIR);
+        assert_eq!(saved.member_ids,receivers);
+        assert!(save_last_stereo_pair(&app,ids.clone(),OTHER.into()).await.is_err());
+        assert_eq!(get_last_stereo_pair(&app).unwrap().unwrap().pair_id,PAIR);
+        save_last_device(app.clone(),"192.0.2.3".into(),7000,"Example".into()).unwrap();
+        assert!(get_last_stereo_pair(&app).unwrap().is_none());
+        save_last_stereo_pair(&app,ids,PAIR.into()).await.unwrap();
+        clear_last_device(app.clone()).unwrap();
+        assert!(get_last_stereo_pair(&app).unwrap().is_none());
+        assert!(get_last_device(app).unwrap().is_none());
     }
     #[tokio::test]
     async fn forget_all_removes_only_local_pair_confirmations() {

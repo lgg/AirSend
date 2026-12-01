@@ -287,9 +287,9 @@ public sealed partial class MainWindow : Window
         if (wheel.IsHorizontalMouseWheel || wheel.MouseWheelDelta == 0 || SpeakersScroll.ScrollableHeight <= 0)
             return;
         // Don't steal the wheel from an open dropdown or nested scroll area.
-        for (var element = args.OriginalSource as DependencyObject;
+        for (var element = args.OriginalSource as UIElement;
             element is not null && element != SpeakersView;
-            element = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(element))
+            element = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(element) as UIElement)
         {
             if (element is ComboBox { IsDropDownOpen: true } || element is ScrollViewer)
                 return;
@@ -555,6 +555,31 @@ public sealed partial class MainWindow : Window
     private async Task Bootstrap()
     {
         await NativeEngine.Invoke(new { command = "start_discovery_stream" });
+        var savedPair = await NativeEngine.Invoke(new { command = "get_last_stereo_pair" });
+        if (savedPair.ValueKind == JsonValueKind.Object)
+        {
+            if (StereoPairs.IsOn != true) return;
+            var id = "stereo:" + savedPair.GetProperty("pair_id").GetString();
+            var memberIds = savedPair.GetProperty("member_ids").EnumerateArray().Select(m => m.GetString()!).ToHashSet(StringComparer.Ordinal);
+            var pairDeadline = System.Diagnostics.Stopwatch.StartNew();
+            do
+            {
+                var pair = (await ReadDevices()).FirstOrDefault(r => r.Id == id && IsCompletePair(r)
+                    && memberIds.Count == 2 && memberIds.SetEquals(r.Members!.Select(m => m.Id)));
+                if (pair is not null)
+                {
+                    output = pair;
+                    connectedRoute = null;
+                    await LoadReceiverSettings(pair,true);
+                    RenderReceivers();
+                    return;
+                }
+                await Task.Delay(250);
+            } while (pairDeadline.Elapsed < TimeSpan.FromSeconds(6));
+            // Never fall back to a single member or replay an old IP if the
+            // previously selected pair is not currently verifiable.
+            return;
+        }
         var last = await NativeEngine.Invoke(new { command = "get_last_device" });
         if (last.ValueKind != JsonValueKind.Object || last.GetProperty("ip").GetString() is not { Length: > 0 } ip) return;
         var port = last.GetProperty("port").GetInt32();
@@ -775,12 +800,17 @@ public sealed partial class MainWindow : Window
                 // Release a previous single-receiver RTSP connection before
                 // selecting a two-connection output.
                 await NativeEngine.Invoke(new { command = "disconnect_device" });
-                await NativeEngine.Invoke(new { command = "clear_last_device" });
+                await NativeEngine.Invoke(new { command = "save_last_stereo_pair",
+                    pair_id = receiver.Id["stereo:".Length..],
+                    device_ids = receiver.Members.Select(m => GroupRoute(m,receiver)!.Id).ToArray() });
                 connectedRoute = null;
             }
             if (cancelRequested) return;
             output = receiver;
             await LoadReceiverSettings(receiver, true);
+            if (receiver.Members is null && connectedRoute is { } selectedRoute)
+                await NativeEngine.Invoke(new { command = "save_last_device", ip = selectedRoute.Ip,
+                    port = selectedRoute.Port, name = receiver.Name });
             RenderReceivers();
         }
         else if (Multiple.IsOn == true) await Stream(receiver, "add_streaming");

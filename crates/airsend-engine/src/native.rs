@@ -187,6 +187,12 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
             argument::<String>(&mut request, "name")?,
         )?),
         "get_last_device" => serialize(crate::get_last_device(app.clone())?),
+        "get_last_stereo_pair" => serialize(crate::get_last_stereo_pair(app)?),
+        "save_last_stereo_pair" => {
+            crate::save_last_stereo_pair(app,argument(&mut request,"device_ids")?,
+                argument(&mut request,"pair_id")?).await?;
+            Ok(Value::Null)
+        }
         "clear_last_device" => serialize(crate::clear_last_device(app.clone())?),
         "save_volume" => serialize(crate::save_volume(
             app.clone(),

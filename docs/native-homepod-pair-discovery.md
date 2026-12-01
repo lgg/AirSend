@@ -68,6 +68,12 @@ rather than being silently replaced by a single receiver. Idle master-volume
 changes are persisted atomically for both physical receivers and the pair;
 active group volume persistence uses the original binding, not a possibly
 reassigned IP address.
+The native UI remembers the last explicitly selected stereo pair using its
+pair ID and both physical member IDs. At startup it restores selection only
+when a complete matching card is found in the initial discovery window;
+it never starts playback or falls back to one member. Saving a single
+receiver or explicitly disconnecting clears the saved pair selection.
+Forgetting a local confirmation also clears its saved selection.
 The legacy Tauri interface does not expose local confirmation.
 
 ## Manual acceptance checks (not executed by this change)
