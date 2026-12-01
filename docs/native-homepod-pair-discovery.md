@@ -12,7 +12,8 @@ on both connections; HomePod owns its channel configuration.
 - A matching explicit tight-sync UUID (TSID) on exactly two distinct physical
   HomePods remains the automatic route. Conflicting routes and more than two
   claimants are not accepted as a stereo pair. Empty, nil, malformed and
-  compound TSIDs do not establish native stereo.
+  compound TSIDs do not establish native stereo. Contradictory duplicate TXT
+  keys or malformed TSIDs on alternate live routes also block grouping.
 - Compound `gid`, parent-group membership, discoverable-leader flags and an
   output group of two devices do not by themselves prove native stereo. A
   temporary multiroom group can advertise the same shape. Do not invent a

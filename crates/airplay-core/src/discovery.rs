@@ -91,16 +91,39 @@ impl Device {
         port: u16,
         txt: HashMap<String, String>,
     ) -> Self {
-        // DNS-SD TXT keys are case-insensitive. Preserve an exact lowercase key
-        // if a malformed advertisement supplies duplicate spellings.
-        let mut normalized = HashMap::new();
-        for (key, value) in &txt {
-            normalized.entry(key.to_ascii_lowercase()).or_insert_with(|| value.clone());
-        }
-        for (key, value) in txt {
-            if key == key.to_ascii_lowercase() {
-                normalized.insert(key, value);
+        // DNS-SD TXT keys are case-insensitive. Normalize deterministically,
+        // preferring exact lowercase keys, but retain conflicting stereo claims.
+        let mut entries: Vec<_> = txt.into_iter().collect();
+        entries.sort_by(|(a,_),(b,_)| {
+            let lower = |s: &str| s == s.to_ascii_lowercase();
+            lower(a).cmp(&lower(b)).then_with(|| a.cmp(b))
+        });
+        let mut normalized: HashMap<String,String> = HashMap::new();
+        let mut stereo_conflicts = std::collections::BTreeSet::new();
+        let mut ambiguous_group = false;
+        for (key,value) in entries {
+            let key = key.to_ascii_lowercase();
+            if [crate::group_info::UNAVAILABLE, crate::group_info::CONFLICT,
+                crate::group_info::TXT_CONFLICT].contains(&key.as_str()) { continue; }
+            if let Some(previous) = normalized.insert(key.clone(),value.clone()) {
+                let relevant = crate::group_info::GROUP_KEYS.contains(&key.as_str())
+                    || matches!(key.as_str(),"deviceid" | "model");
+                let equal = if key == "tsid" {
+                    normalize_stereo_id(&previous).is_some()
+                        && normalize_stereo_id(&previous) == normalize_stereo_id(&value)
+                } else { previous == value };
+                if relevant && !equal {
+                    ambiguous_group = true;
+                    if key == "tsid" {
+                        stereo_conflicts.extend([previous.as_str(),value.as_str()].into_iter()
+                            .filter_map(normalize_stereo_id));
+                    }
+                }
             }
+        }
+        if ambiguous_group {
+            normalized.insert(crate::group_info::TXT_CONFLICT.into(),
+                stereo_conflicts.into_iter().collect::<Vec<_>>().join(","));
         }
         let txt = normalized;
         let model = txt.get("model").or_else(|| txt.get("am")).cloned();
@@ -323,6 +346,25 @@ mod tests {
         assert!(make("tsid", "local:fake").tight_sync_id.is_none());
         assert!(make("tsid", "00000000-0000-0000-0000-000000000000").tight_sync_id.is_none());
         assert!(make("tsid", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee+1").tight_sync_id.is_none());
+    }
+
+    #[test]
+    fn contradictory_case_variants_keep_all_stereo_claims() {
+        let d = super::Device::from_txt("speaker._airplay._tcp.local.".into(),
+            "Example".into(), "speaker.local.".into(), vec![], 7000,
+            std::collections::HashMap::from([
+                ("tsid".into(),"11111111-1111-4111-8111-111111111111".into()),
+                ("TSID".into(),"22222222-2222-4222-8222-222222222222".into()),
+                ("Tsid".into(),"33333333-3333-4333-8333-333333333333".into()),
+                ("model".into(),"AudioAccessory5,1".into()),
+            ]));
+        let claims=&d.txt[crate::group_info::TXT_CONFLICT];
+        for id in ["11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333"] {
+            assert!(claims.split(',').any(|value| value == id));
+        }
+        assert!(crate::groups::resolve_stereo_routes(vec![d])[0].tight_sync_id.is_none());
     }
 
     #[test]

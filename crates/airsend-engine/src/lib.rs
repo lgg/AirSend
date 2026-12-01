@@ -340,10 +340,12 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
                 DiscoveryEvent::Resolved(device) => {
                     let state = app_pump.discovery();
                     if let Ok(mut cache) = state.cache.lock() {
-                        let changed = (cap_core::group_info::eligible(&device)
-                            || cache.get(&device.id).is_some_and(cap_core::group_info::eligible))
+                        let group_claim = |d: &Device| cap_core::group_info::eligible(d)
+                            || d.group_id.is_some() || d.tight_sync_id.is_some() || d.txt.contains_key("pgid");
+                        let changed = (group_claim(&device)
+                            || cache.get(&device.id).is_some_and(group_claim))
                             && cache.get(&device.id).map_or(true, |old|
-                                !cap_core::group_info::same_route(old,&device));
+                                !cap_core::group_info::same_topology(old,&device));
                         if changed {
                             state.topology_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
                             if let Ok(mut observed) = state.group_info.lock() { observed.remove(&device.id); }
@@ -356,10 +358,12 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
                     let state = app_pump.discovery();
                     if let Ok(mut cache) = state.cache.lock() {
                         if let Some(device) = cache.get_mut(&id) {
-                            device.available = false;
+                            if device.available {
+                                device.available = false;
+                                state.topology_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
+                                if let Ok(mut observed) = state.group_info.lock() { observed.remove(&id); }
+                            }
                         }
-                        state.topology_revision.fetch_add(1,std::sync::atomic::Ordering::Release);
-                        if let Ok(mut observed) = state.group_info.lock() { observed.remove(&id); }
                     }
                     let _ = app_pump.emit("airplay://device-removed", &id);
                 }
@@ -2573,9 +2577,11 @@ impl AppHandle {
     }
 
     pub fn stereo_snapshot(&self) -> Result<(Vec<Device>, Vec<cap_core::groups::StereoCandidate>), String> {
-        let devices = self.discovery().cache.lock().map_err(|e| e.to_string())?
-            .values().cloned().collect();
-        Ok(self.resolve_stereo_snapshot(devices))
+        // Hold the raw-cache guard until the matching observation snapshot
+        // has been resolved. Discovery and observation writes use this same
+        // lock order, preventing a mixed old/new device snapshot.
+        let cache = self.discovery().cache.lock().map_err(|e| e.to_string())?;
+        Ok(self.resolve_stereo_snapshot(cache.values().cloned().collect()))
     }
 
     pub fn discovered_devices(&self) -> Result<Vec<Device>, String> {

@@ -14,6 +14,7 @@ pub const GROUP_KEYS: &[&str] = &["gid", "pgid", "gpn", "tsid", "igl", "gcgl",
 // Internal snapshot markers. They are never published as DNS-SD or serialized TXT.
 pub const UNAVAILABLE: &str = "airsend-local-group-probe-unavailable";
 pub const CONFLICT: &str = "airsend-local-conflicting-tsid";
+pub const TXT_CONFLICT: &str = "airsend-local-conflicting-advertisement";
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const REQUEST: &[u8] = b"GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/950.7.1\r\nX-Apple-ProtocolVersion: 1\r\nAccept: application/x-apple-binary-plist\r\n\r\n";
@@ -42,11 +43,17 @@ pub fn preferred_ip(device: &Device) -> Option<std::net::IpAddr> {
 }
 
 pub fn same_route(a: &Device, b: &Device) -> bool {
-    eligible(a) && eligible(b) && a.id == b.id && a.hardware_id == b.hardware_id
+    eligible(a) && eligible(b) && same_topology(a,b)
+}
+
+pub fn same_topology(a: &Device, b: &Device) -> bool {
+    a.available == b.available && a.manual == b.manual && a.kind == b.kind
+        && a.id == b.id && a.hardware_id == b.hardware_id
         && a.model == b.model && a.port == b.port && a.supports_airplay2 == b.supports_airplay2
         && a.addresses.len() == b.addresses.len()
         && a.addresses.iter().all(|ip| b.addresses.contains(ip))
         && GROUP_KEYS.iter().all(|key| a.txt.get(*key) == b.txt.get(*key))
+        && a.txt.get(TXT_CONFLICT) == b.txt.get(TXT_CONFLICT)
         && a.group_id == b.group_id && a.tight_sync_id == b.tight_sync_id
         && a.group_name == b.group_name && a.is_group_leader == b.is_group_leader
 }
@@ -93,6 +100,7 @@ impl GroupInfo {
     pub fn apply(&self, device: &mut Device) -> bool {
         if !self.matches(device) { return false; }
         let explicit = device.tight_sync_id.clone();
+        let raw_tsid = device.txt.get("tsid").cloned();
         let direct = self.fields.get("tsid").and_then(|v| uuid::Uuid::parse_str(v.trim()).ok())
             .filter(|id| !id.is_nil()).map(|v| v.to_string());
         for key in GROUP_KEYS {
@@ -102,11 +110,15 @@ impl GroupInfo {
         device.group_id = self.fields.get("gid").cloned();
         device.group_name = self.fields.get("gpn").cloned();
         device.is_group_leader = self.fields.get("igl").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if explicit.is_some() && direct.is_some() && explicit != direct {
-            // Preserve both claims for the resolver: a conflicting route must
-            // also prevent another receiver claiming either ID from forming a pair.
-            device.tight_sync_id = explicit;
-            device.txt.insert(CONFLICT.into(), direct.unwrap());
+        let invalid_raw = raw_tsid.is_some() && explicit.is_none();
+        let invalid_direct = self.fields.contains_key("tsid") && direct.is_none();
+        if invalid_raw || invalid_direct || (explicit.is_some() && direct.is_some() && explicit != direct) {
+            // Preserve the original and new claims, even on a second pass of
+            // the resolver. Malformed explicit evidence must not become a
+            // valid inferred pair after merging with another route.
+            if let Some(raw) = raw_tsid { device.txt.insert("tsid".into(),raw); }
+            device.txt.insert(CONFLICT.into(), direct.clone().unwrap_or_default());
+            device.tight_sync_id = explicit.or(direct);
         } else {
             // Some receivers expose TSID in mDNS but omit it in /info.
             // Keep explicit discovery evidence; /info group IDs never replace it.
@@ -209,6 +221,20 @@ mod tests {
         assert!(!same_route(&raw,&observed));
         let mut other = raw.clone(); other.hardware_id=Some("020000000002".into());
         assert!(!info.apply(&mut other));
+    }
+
+    #[test]
+    fn malformed_direct_tsid_cannot_be_masked_by_valid_mdns_tsid() {
+        let mut d=device(7000);
+        let id="11111111-1111-4111-8111-111111111111";
+        d.tight_sync_id=Some(id.into());
+        d.txt.insert("tsid".into(),id.into());
+        let info=decode_info(&plist_body(&["deviceid=02:00:00:00:00:01","model=AudioAccessory5,1",
+            "tsid=malformed"])).unwrap();
+        assert!(info.apply(&mut d));
+        assert!(d.txt.contains_key(CONFLICT));
+        assert_eq!(d.txt.get("tsid").map(String::as_str),Some(id));
+        assert!(crate::groups::resolve_stereo_routes(vec![d])[0].tight_sync_id.is_none());
     }
 
     #[test]

@@ -25,17 +25,17 @@ pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
     for device in devices.iter().filter(|d| live(d)) {
         let entry = evidence.entry(device.receiver_id()).or_default();
         entry.homepod |= device.kind == DeviceKind::HomePod;
-        if let Some(id) = device.txt.get(crate::group_info::CONFLICT) {
-            entry.conflicting = true;
-            entry.explicit.insert(id.clone());
+        for marker in [crate::group_info::CONFLICT,crate::group_info::TXT_CONFLICT] {
+            if let Some(claims) = device.txt.get(marker) {
+                entry.conflicting = true;
+                entry.explicit.extend(claims.split(',').filter_map(valid_uuid));
+            }
         }
-        if let Some(id) = &device.tight_sync_id {
-            if !id.starts_with("local:") {
-                if uuid::Uuid::parse_str(id).ok().is_some_and(|id| !id.is_nil()) {
-                    entry.explicit.insert(id.clone());
-                } else {
-                    entry.conflicting = true;
-                }
+        for claim in [device.txt.get("tsid"),device.tight_sync_id.as_ref()].into_iter().flatten() {
+            if let Some(id) = valid_uuid(claim) {
+                entry.explicit.insert(id);
+            } else if !claim.starts_with("local:") || device.txt.get("tsid") == Some(claim) {
+                entry.conflicting = true;
             }
         }
     }
@@ -63,6 +63,10 @@ pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
 
 /// The complete compound group ID matters for current membership. The first
 /// component is also used to scope local confirmation; the second may rotate.
+fn valid_uuid(value: &str) -> Option<String> {
+    uuid::Uuid::parse_str(value.trim()).ok().filter(|id| !id.is_nil()).map(|id| id.to_string())
+}
+
 fn compound_gid(value: &str) -> Option<(String, String)> {
     let parts: Vec<_> = value.split('+').collect();
     let (a, b, marker) = match parts.as_slice() {
@@ -70,8 +74,8 @@ fn compound_gid(value: &str) -> Option<(String, String)> {
         [a,"1",b] => (*a,*b,"+1"),
         _ => return None,
     };
-    let a = uuid::Uuid::parse_str(a).ok()?.to_string();
-    let b = uuid::Uuid::parse_str(b).ok()?.to_string();
+    let a = valid_uuid(a)?;
+    let b = valid_uuid(b)?;
     if a == b { return None; }
     Some((a.clone(), format!("{a}{marker}+{b}")))
 }
@@ -94,6 +98,7 @@ fn flag(device: &Device, name: &str) -> bool {
 fn usable_candidate_observation(device: &Device) -> bool {
     !device.txt.contains_key(crate::group_info::UNAVAILABLE)
         && !device.txt.contains_key(crate::group_info::CONFLICT)
+        && !device.txt.contains_key(crate::group_info::TXT_CONFLICT)
         // Malformed explicit stereo evidence is a conflict, not a license
         // to infer a different pair from the group fields.
         && !device.txt.contains_key("tsid")
@@ -150,8 +155,9 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
             continue;
         }
         // Another live route with explicit stereo metadata takes precedence.
-        if devices.iter().any(|d| live(d) && d.tight_sync_id.is_some()
-            && (d.receiver_id() == leader_id || d.receiver_id() == member_id)) { continue; }
+        if devices.iter().any(|d| live(d)
+            && (d.receiver_id() == leader_id || d.receiver_id() == member_id)
+            && (d.tight_sync_id.is_some() || !usable_candidate_observation(d))) { continue; }
         let mut macs = [leader.hardware_id.as_deref().unwrap(), member.hardware_id.as_deref().unwrap()];
         macs.sort_unstable();
         result.push(StereoCandidate {
@@ -338,6 +344,31 @@ mod tests {
         let resolved=resolve_stereo_routes(d);
         assert!(resolved[0].tight_sync_id.is_none());
         assert!(resolved[2].tight_sync_id.is_none());
+        assert!(!stereo_pairs(&resolved).iter().any(|p| p.complete));
+    }
+    #[test]
+    fn alternate_route_with_malformed_tsid_blocks_explicit_and_local_grouping() {
+        let mut d=members(GID);
+        let mut raop=d[0].clone();
+        raop.id="a._raop._tcp.local.".into();
+        raop.txt.insert("tsid".into(),"malformed".into());
+        d.push(raop);
+        assert!(stereo_candidates(&d).is_empty());
+        d[0].tight_sync_id=Some(ROOT.into());
+        d[1].tight_sync_id=Some(ROOT.into());
+        assert!(!stereo_pairs(&d).iter().any(|p| p.complete));
+    }
+    #[test]
+    fn repeated_resolution_retains_conflicting_raw_claims() {
+        let mut d=members(GID);
+        d[0].txt.insert("tsid".into(),ROOT.into());
+        d[0].tight_sync_id=Some(ROOT.into());
+        d[0].txt.insert(crate::group_info::CONFLICT.into(),
+            "22222222-2222-4222-8222-222222222222".into());
+        d[1].txt.insert("tsid".into(),ROOT.into());
+        d[1].tight_sync_id=Some(ROOT.into());
+        let resolved=resolve_stereo_routes(d);
+        assert!(resolved[0].tight_sync_id.is_none());
         assert!(!stereo_pairs(&resolved).iter().any(|p| p.complete));
     }
     #[test]
