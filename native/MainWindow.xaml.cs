@@ -25,7 +25,7 @@ public sealed partial class MainWindow : Window
             : Id;
     }
 
-    private sealed record Receiver(string Id, string Name, Device[] Routes, Receiver[]? Members = null, bool Candidate = false)
+    private sealed record Receiver(string Id, string Name, Device[] Routes, Receiver[]? Members = null, bool Candidate = false, bool Retained = false)
     {
         public string Address(bool shorten = false)
         {
@@ -394,7 +394,7 @@ public sealed partial class MainWindow : Window
         // Keep the active group stoppable if discovery changes during a session.
         if (output is { Members: not null } currentPair && (active.Count != 0 || recovering || pendingResume is not null)
             && !list.Any(r => r.Id == currentPair.Id))
-            list.Add(currentPair);
+            list.Add(currentPair with { Retained = true });
         else if (output is { Members: not null } idlePair && active.Count == 0 && !recovering && pendingResume is null)
         {
             output = list.FirstOrDefault(r => r.Id == idlePair.Id && !r.Candidate);
@@ -422,6 +422,7 @@ public sealed partial class MainWindow : Window
                 Text = receiver.Candidate ? L("Posible pareja de Casa; requiere confirmación", "Possible Home pair; confirmation required")
                     : receiver.Id.StartsWith("stereo:local:", StringComparison.Ordinal)
                         ? L("Pareja confirmada localmente", "Locally confirmed Home pair") + " · " + receiver.Description(true)
+                            + (IsAvailable(receiver) ? "" : " · " + L("No disponible", "Unavailable"))
                         : IsAvailable(receiver) ? receiver.Description(true)
                             : $"{receiver.Description(true)} · {L("No disponible", "Unavailable")}",
                 FontSize = 12,
@@ -631,6 +632,8 @@ public sealed partial class MainWindow : Window
 
     private string? AirPlayError(string code) => code switch
     {
+        "stereo_candidate_changed" => L("La topología cambió. Actualiza la lista y vuelve a elegir la pareja.", "The speaker topology changed. Refresh the list and choose the pair again."),
+        "incomplete_stereo_pair" => L("Pareja estéreo incompleta.", "Incomplete stereo pair."),
         "stream: authentication" => L("El altavoz rechazó la conexión. Revisa los permisos de AirPlay en Casa.",
             "The speaker rejected the connection. Check AirPlay permissions in Home."),
         "stream: ptp_negotiation" => L("No se pudo sincronizar el reloj del altavoz.",

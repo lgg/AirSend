@@ -819,18 +819,21 @@ async fn prepare_synchronized_stream(
     Ok(active)
 }
 
-pub async fn start_group_streaming(
-    app: AppHandle,
-    device_ids: Vec<String>,
-    stereo_pair: bool,
-    latency_ms: u32,
-    state: &StreamingState,
-) -> Result<Vec<StreamingInfo>, String> {
-    cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
-    if device_ids.len() != 2 || device_ids[0] == device_ids[1] {
-        return Err("group_requires_two_receivers".into());
+struct GroupSelection {
+    targets: Vec<(String, u16, String, f32)>,
+    identities: Vec<String>,
+    pair_id: Option<String>,
+}
+
+impl GroupSelection {
+    fn same_selection(&self, other: &Self) -> bool {
+        self.identities == other.identities && self.pair_id == other.pair_id
+            && self.targets.iter().map(|t| (&t.0,t.1)).eq(other.targets.iter().map(|t| (&t.0,t.1)))
     }
-    let targets = {
+}
+
+fn group_selection(app: &AppHandle, device_ids: &[String], stereo_pair: bool) -> Result<GroupSelection,String> {
+    let (targets, identities, pair_id) = {
         let discovery = app.discovery();
         let cache = discovery.cache.lock().map_err(|e| e.to_string())?;
         let resolved = app.resolve_stereo_snapshot(cache.values().cloned().collect()).0;
@@ -849,13 +852,21 @@ pub async fn start_group_streaming(
             return Err("group_requires_two_receivers".into());
         }
         if stereo_pair
-            && (devices.iter().any(|d| d.kind != cap_core::DeviceKind::HomePod)
+            && (devices.iter().any(|d| d.kind != cap_core::DeviceKind::HomePod
+                    || !d.supports_airplay2 || !d.id.to_ascii_lowercase().contains("._airplay._tcp."))
                 || devices[0].tight_sync_id.is_none()
                 || devices[0].tight_sync_id != devices[1].tight_sync_id)
         {
             return Err("incomplete_stereo_pair".into());
         }
-        devices
+        if stereo_pair && devices[0].port == devices[1].port
+            && devices[0].addresses.iter().any(|ip| devices[1].addresses.contains(ip))
+        {
+            return Err("group_requires_two_receivers".into());
+        }
+        let identities = devices.iter().map(|d| d.receiver_id()).collect::<Vec<_>>();
+        let pair_id = if stereo_pair { devices[0].tight_sync_id.clone() } else { None };
+        let targets = devices
             .into_iter()
             .map(|d| {
                 let ip = d
@@ -867,14 +878,58 @@ pub async fn start_group_streaming(
                 let preferences = get_receiver_preferences(app.clone(), d.receiver_id())?;
                 Ok((ip.to_string(), d.port, d.name, preferences.volume))
             })
-            .collect::<Result<Vec<_>, String>>()?
+            .collect::<Result<Vec<_>, String>>()?;
+        (targets, identities, pair_id)
     };
+    Ok(GroupSelection { targets, identities, pair_id })
+}
+
+pub async fn start_group_streaming(
+    app: AppHandle,
+    device_ids: Vec<String>,
+    stereo_pair: bool,
+    latency_ms: u32,
+    state: &StreamingState,
+) -> Result<Vec<StreamingInfo>, String> {
+    cap_core::streaming::validate_latency_ms(latency_ms).map_err(|e| e.to_string())?;
+    if device_ids.len() != 2 || device_ids[0] == device_ids[1] {
+        return Err("group_requires_two_receivers".into());
+    }
+    let selection = group_selection(&app, &device_ids, stereo_pair)?;
     let mut token = state.control.begin();
     let generation = token.generation;
     let _operation = state.operation.lock().await;
     if state.control.current() != generation {
         return Err("session_cancelled".into());
     }
+    // Before playing a locally confirmed pair, recheck /info under the same
+    // operation lock used by streaming. Never substitute a different receiver.
+    if stereo_pair && selection.pair_id.as_deref().is_some_and(|id| id.starts_with("local:"))
+        && state.inner.lock().await.is_none()
+    {
+        let refreshed = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err("session_cancelled".into()),
+            result = app.refresh_homepod_group_metadata_locked(true) => result,
+        };
+        match refreshed {
+            Ok(true) => { let _ = app.emit("airplay://group-topology-changed", ()); }
+            Ok(false) => {}
+            Err(error) => {
+                monitor_active(&app, state, generation).await;
+                return Err(error);
+            }
+        }
+    }
+    let selection = match group_selection(&app, &device_ids, stereo_pair) {
+        Ok(current) if selection.same_selection(&current) => current,
+        _ => {
+            monitor_active(&app, state, generation).await;
+            return Err("stereo_candidate_changed".into());
+        }
+    };
+    if state.control.current() != generation { return Err("session_cancelled".into()); }
+    let targets = selection.targets;
     state.standby.lock().unwrap().take();
     emit_session(&app, generation, "preparing");
     let prepared = tokio::select! { biased; _ = token.cancelled() => return Err("session_cancelled".into()), result = prepare_synchronized_stream(app.clone(), &targets, latency_ms, generation) => result };
@@ -2180,13 +2235,19 @@ impl AppHandle {
         if self.streaming().inner.try_lock().map_or(true, |s| s.is_some()) {
             return Ok(false);
         }
+        self.refresh_homepod_group_metadata_locked(false).await
+    }
+
+    // The caller holds the stream-operation lock. No synchronous cache guard
+    // survives a network await, and every response is checked against its source.
+    async fn refresh_homepod_group_metadata_locked(&self, force: bool) -> Result<bool, String> {
         let state = self.discovery();
         let raw: Vec<_> = state.cache.lock().map_err(|e| e.to_string())?.values().cloned().collect();
         let mut due = {
             let cached = state.group_info.lock().map_err(|e| e.to_string())?;
             raw.iter().filter(|d| cap_core::group_info::eligible(d)
-                && cached.get(&d.id).map_or(true, |o| !cap_core::group_info::same_route(&o.route,d)
-                    || o.at.elapsed() >= GROUP_INFO_REFRESH)).cloned().collect::<Vec<_>>()
+                && (force || cached.get(&d.id).map_or(true, |o| !cap_core::group_info::same_route(&o.route,d)
+                    || o.at.elapsed() >= GROUP_INFO_REFRESH))).cloned().collect::<Vec<_>>()
         };
         due.sort_by(|a,b| a.id.cmp(&b.id));
         // Bound each polling pass; timeouts are concurrent, not per-device serial waits.
@@ -2210,30 +2271,32 @@ impl AppHandle {
             if !cache.get(&route.id).is_some_and(|d| cap_core::group_info::same_route(&route,d)) {
                 continue;
             }
-            changed |= cached.get(&route.id).map_or(true, |o| o.info != info);
+            changed |= cached.get(&route.id).map_or(true, |o| o.info != info || o.at.elapsed() > GROUP_INFO_MAX_AGE);
             cached.insert(route.id.clone(), GroupObservation {route,at:Instant::now(),info});
         }
         Ok(changed)
     }
 
     fn group_observations(&self, mut raw: Vec<Device>) -> Vec<Device> {
-        if let Ok(cached) = self.discovery().group_info.lock() {
-            for d in &mut raw {
-                if let Some(observation) = cached.get(&d.id) {
-                    if cap_core::group_info::same_route(&observation.route,d) {
-                        if observation.at.elapsed() <= GROUP_INFO_MAX_AGE {
-                            if let Some(info) = &observation.info {
-                                if info.apply(d) { continue; }
-                            }
-                        }
-                        // A failed/expired probe must not turn a stale group into
-                        // a local stereo candidate. Explicit mDNS TSID remains valid.
-                        d.group_id = None;
-                        d.txt.remove("gid");
-                        d.txt.remove("pgid");
+        let cached = self.discovery().group_info.lock().ok();
+        for d in &mut raw {
+            if !cap_core::group_info::eligible(d) { continue; }
+            // Remove any externally advertised copy of the internal marker.
+            d.txt.remove(cap_core::group_info::UNAVAILABLE);
+            d.txt.remove(cap_core::group_info::CONFLICT);
+            if let Some(observation) = cached.as_ref().and_then(|c| c.get(&d.id)) {
+                if cap_core::group_info::same_route(&observation.route,d)
+                    && observation.at.elapsed() <= GROUP_INFO_MAX_AGE
+                {
+                    if let Some(info) = &observation.info {
+                        if info.apply(d) { continue; }
                     }
                 }
             }
+            // Fail closed for inferred pairs but retain the raw group claim:
+            // a third receiver whose probe timed out must still block grouping.
+            // Ordinary speakers and explicit mDNS TSIDs remain usable.
+            d.txt.insert(cap_core::group_info::UNAVAILABLE.into(),"1".into());
         }
         raw
     }

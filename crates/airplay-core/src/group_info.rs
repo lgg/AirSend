@@ -11,6 +11,9 @@ use tokio::time::timeout;
 
 pub const GROUP_KEYS: &[&str] = &["gid", "pgid", "gpn", "tsid", "igl", "gcgl",
     "pgcgl", "psgid", "psgtp", "pgmid", "pgms"];
+// Internal snapshot markers. They are never published as DNS-SD or serialized TXT.
+pub const UNAVAILABLE: &str = "airsend-local-group-probe-unavailable";
+pub const CONFLICT: &str = "airsend-local-conflicting-tsid";
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const REQUEST: &[u8] = b"GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/950.7.1\r\nX-Apple-ProtocolVersion: 1\r\nAccept: application/x-apple-binary-plist\r\n\r\n";
@@ -92,10 +95,10 @@ impl GroupInfo {
         device.group_name = self.fields.get("gpn").cloned();
         device.is_group_leader = self.fields.get("igl").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         if explicit.is_some() && direct.is_some() && explicit != direct {
-            device.tight_sync_id = None;
-            device.group_id = None;
-            device.txt.remove("gid");
-            device.txt.remove("tsid");
+            // Preserve both claims for the resolver: a conflicting route must
+            // also prevent another receiver claiming either ID from forming a pair.
+            device.tight_sync_id = explicit;
+            device.txt.insert(CONFLICT.into(), direct.unwrap());
         } else {
             // Some receivers expose TSID in mDNS but omit it in /info.
             // Keep explicit discovery evidence; /info group IDs never replace it.

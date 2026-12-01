@@ -289,7 +289,7 @@ public sealed partial class MainWindow
         receiver.Routes.FirstOrDefault(route => route.Available && route.Addresses.Length != 0
             && (pair is null || (route.IsAirPlay && pair.Id == "stereo:" + route.Pair)));
 
-    private static bool IsCompletePair(Receiver receiver) => !receiver.Candidate && receiver.Members is { Length: 2 } members
+    private static bool IsCompletePair(Receiver receiver) => !receiver.Candidate && !receiver.Retained && receiver.Members is { Length: 2 } members
         && members.All(member => GroupRoute(member, receiver) is not null);
 
     private async void OnGroupPlay(object sender, RoutedEventArgs args) => await Run(async () =>

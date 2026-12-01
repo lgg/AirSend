@@ -1,0 +1,64 @@
+# Native HomePod stereo discovery
+
+## Scope
+
+AirPlay 2 playback and native HomePod stereo discovery are separate problems.
+This change does not modify PCM channel mapping, encoding, PTP, RTP or the
+synchronized audio pump. A native pair receives the existing full stereo stream
+on both connections; HomePod owns its channel configuration.
+
+## Evidence and limits
+
+- A matching explicit tight-sync ID (TSID) on exactly two distinct physical
+  HomePods remains the automatic route. Conflicting routes and more than two
+  claimants are not accepted as a stereo pair.
+- Compound `gid`, parent-group membership, discoverable-leader flags and an
+  output group of two devices do not by themselves prove native stereo. A
+  temporary multiroom group can advertise the same shape. Do not invent a
+  TSID, infer stereo from device names, or derive channel roles from the leader.
+- For devices with no explicit TSID, a bounded read-only RTSP GET /info
+  using a compatible AirPlay User-Agent provides current group observations.
+  This requires no HAP credentials, pairing, playback setup, or Python.
+  Hardware identity and model must match the discovered route. Original mDNS
+  data remains unchanged. Timeout, invalid identity or expired observations
+  prevent a local candidate; a third device's raw group claim still counts.
+- A matching compound group with one leader and one follower is only a
+  *possible* Home pair. The native Windows UI requests confirmation that the
+  user already has a functioning stereo pair in Apple Home. It does not create
+  a group or change Apple Home settings. The confirmation is stored locally
+  against the two physical receiver identities and leading group component.
+  A rotating secondary group component does not require confirmation again.
+  The UI labels this fallback "Locally confirmed Home pair".
+- If the live topology no longer matches, the local card is not usable.
+  Confirmation cannot distinguish a later, identically advertised multiroom
+  group of the same two receivers; forget the local confirmation when unlinking
+  a Home pair. A complete automatic solution requires additional trustworthy
+  native cluster/Home metadata that is not available in these observations.
+
+## Playback
+
+The group is revalidated against live identities and routes at start.
+Local confirmations get a fresh /info check before an idle start. The
+existing two-receiver synchronized playback path is used. A retained card
+for a disappearing active group permits Stop, not a stale new start.
+Native standby resume resolves current routes instead of replaying an
+old pair endpoint list. Native automatic reconnect policy is unchanged.
+The legacy Tauri interface does not expose local confirmation.
+
+## Manual acceptance checks (not executed by this change)
+
+1. Verify native Apple Home stereo (one destination and correct L/R).
+2. Open the Speakers tab with grouping enabled. Explicit pairs should group
+   automatically; a plausible no-TSID group requires confirmation.
+3. Confirm an existing pair, play from the single card, check L/R and audible
+   timing. Restart AirSend and verify the saved confirmation.
+4. Stop, change receiver IP or the secondary group identifier, rescan, and
+   check that the correct physical members are selected.
+5. Check single speakers, a missing member, a third grouped receiver, a
+   temporary two-device multiroom group, a failed /info request, and the
+   Forget action. None should silently create an unconfirmed stereo pair.
+6. Verify standby/resume and Stop when discovery changes during playback.
+7. Verify mouse-wheel scrolling over empty areas, speaker cards and buttons.
+
+Do not publish real device identifiers, names, local addresses, credentials,
+or raw diagnostic captures. Regression fixtures use synthetic data.

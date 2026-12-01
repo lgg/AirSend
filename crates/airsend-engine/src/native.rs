@@ -37,7 +37,7 @@ impl NativeHost {
         let updates = Arc::new(Updates::default());
         let notifications = updates.clone();
         let app = AppHandle::new(path, move |name, data| match name {
-            "airplay://device" | "airplay://device-removed" => {
+            "airplay://device" | "airplay://device-removed" | "airplay://group-topology-changed" => {
                 notifications.discovery.fetch_add(1, Ordering::Release);
             }
             "airplay://error" => *notifications.error.lock().unwrap() = Some(data),

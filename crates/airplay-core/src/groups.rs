@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 struct PairEvidence {
     homepod: bool,
     explicit: BTreeSet<String>,
+    conflicting: bool,
 }
 
 fn airplay(device: &Device) -> bool {
@@ -24,6 +25,10 @@ pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
     for device in devices.iter().filter(|d| live(d)) {
         let entry = evidence.entry(device.receiver_id()).or_default();
         entry.homepod |= device.kind == DeviceKind::HomePod;
+        if let Some(id) = device.txt.get(crate::group_info::CONFLICT) {
+            entry.conflicting = true;
+            entry.explicit.insert(id.clone());
+        }
         if let Some(id) = &device.tight_sync_id {
             if !id.starts_with("local:") {
                 entry.explicit.insert(id.clone());
@@ -41,7 +46,7 @@ pub fn resolve_stereo_routes(mut devices: Vec<Device>) -> Vec<Device> {
             device.tight_sync_id = if live(device) {
                 evidence.get(&device.receiver_id()).and_then(|e| {
                     let id = e.explicit.first()?;
-                    (e.homepod && e.explicit.len() == 1 && claims.get(id).copied().unwrap_or(0) <= 2)
+                    (e.homepod && !e.conflicting && e.explicit.len() == 1 && claims.get(id).copied().unwrap_or(0) <= 2)
                         .then(|| id.clone())
                 })
             } else {
@@ -82,6 +87,11 @@ fn flag(device: &Device, name: &str) -> bool {
     device.txt.get(name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn usable_candidate_observation(device: &Device) -> bool {
+    !device.txt.contains_key(crate::group_info::UNAVAILABLE)
+        && !device.txt.contains_key(crate::group_info::CONFLICT)
+}
+
 fn theater(device: &Device) -> bool {
     flag(device, "psgtp") || ["psgid", "pgmid", "pgms"].iter()
         .any(|k| device.txt.get(*k).is_some_and(|v| !v.is_empty() && v != "0"))
@@ -98,7 +108,7 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
     let mut result = Vec::new();
     for routes in physical.values() {
         let [leader] = routes.as_slice() else { continue; };
-        if leader.kind != DeviceKind::HomePod || !leader.supports_airplay2
+        if !usable_candidate_observation(leader) || leader.kind != DeviceKind::HomePod || !leader.supports_airplay2
             || leader.hardware_id.is_none() || !leader.is_group_leader
             || !flag(leader, "gcgl") || theater(leader)
             || leader.txt.contains_key("pgid") || leader.tight_sync_id.is_some()
@@ -110,9 +120,9 @@ pub fn stereo_candidates(devices: &[Device]) -> Vec<StereoCandidate> {
         )).collect();
         if matching.len() != 2 { continue; }
         let leader_id = leader.receiver_id();
-        let Some((_, paths)) = matching.into_iter().find(|(id, _)| id.as_str() != leader_id) else { continue; };
+        let Some((_, paths)) = matching.into_iter().find(|(id, _)| id.as_str() != leader_id.as_str()) else { continue; };
         let [member] = paths.as_slice() else { continue; };
-        if member.kind != DeviceKind::HomePod || !member.supports_airplay2 || member.hardware_id.is_none()
+        if !usable_candidate_observation(member) || member.kind != DeviceKind::HomePod || !member.supports_airplay2 || member.hardware_id.is_none()
             || member.model.is_none() || member.model != leader.model
             || (member.port == leader.port && member.addresses.iter().any(|ip| leader.addresses.contains(ip)))
             || member.is_group_leader || !flag(member, "gcgl") || !flag(member, "pgcgl")
@@ -263,6 +273,17 @@ mod tests {
         assert!(stereo_candidates(&d).is_empty());
     }
     #[test]
+    fn missing_observations_cannot_create_pairs_or_hide_third_member_claims() {
+        let mut d=members(GID);
+        d[1].txt.insert(crate::group_info::UNAVAILABLE.into(),"1".into());
+        assert!(stereo_candidates(&d).is_empty());
+        let mut d=members(GID);
+        let mut third=speaker("001122334477",GID,false);
+        third.txt.insert(crate::group_info::UNAVAILABLE.into(),"1".into());
+        d.push(third);
+        assert!(stereo_candidates(&d).is_empty());
+    }
+    #[test]
     fn explicit_ids_win_and_are_deduplicated_across_live_routes() {
         let mut d=members(GID);
         d[0].tight_sync_id=Some(ROOT.into());
@@ -279,6 +300,21 @@ mod tests {
         d[2].tight_sync_id=Some("different".into());
         let resolved=resolve_stereo_routes(d);
         assert!(resolved[0].tight_sync_id.is_none() && resolved[2].tight_sync_id.is_none());
+    }
+    #[test]
+    fn conflicting_direct_and_mdns_ids_do_not_form_a_pair_on_alternate_routes() {
+        let mut d=members(GID);
+        d[0].tight_sync_id=Some(ROOT.into());
+        d[1].tight_sync_id=Some(ROOT.into());
+        d[0].txt.insert(crate::group_info::CONFLICT.into(),"different".into());
+        let mut raop=d[0].clone();
+        raop.id="a._raop._tcp.local.".into();
+        raop.txt.remove(crate::group_info::CONFLICT);
+        d.push(raop);
+        let resolved=resolve_stereo_routes(d);
+        assert!(resolved[0].tight_sync_id.is_none());
+        assert!(resolved[2].tight_sync_id.is_none());
+        assert!(!stereo_pairs(&resolved).iter().any(|p| p.complete));
     }
     #[test]
     fn explicit_group_with_three_receivers_is_not_a_stereo_pair() {
