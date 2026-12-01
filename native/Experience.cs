@@ -41,7 +41,7 @@ public sealed partial class MainWindow
         BufferTitle.Text = L("Retraso de reproducción", "Playback delay");
         MultipleLabel.Text = L("Reproducir en varios dispositivos", "Play on multiple devices");
         MultipleDescription.Text = L("Añade otro altavoz mientras escuchas.", "Add another speaker while listening.");
-        StereoPairsDescription.Text = L("Agrupa los altavoces que ya emparejaste en la app Casa.", "Show speakers paired in the Home app together.");
+        StereoPairsDescription.Text = L("Muestra parejas anunciadas o confirmadas localmente. Las posibles parejas requieren confirmación.", "Show advertised stereo pairs and locally confirmed Home pairs. Possible pairs require confirmation.");
         LegacyTimingDescription.Text = L("Pruébala si un altavoz no conecta.", "Try this if a speaker cannot connect.");
         MuteLocalLabel.Text = L("Silenciar salida local", "Mute local output");
         MuteLocalDescription.Text = L("Deja de oír el audio en el PC mientras se envía al altavoz.", "Mute PC audio while sending it to the speaker.");

@@ -25,7 +25,7 @@ public sealed partial class MainWindow : Window
             : Id;
     }
 
-    private sealed record Receiver(string Id, string Name, Device[] Routes, Receiver[]? Members = null)
+    private sealed record Receiver(string Id, string Name, Device[] Routes, Receiver[]? Members = null, bool Candidate = false)
     {
         public string Address(bool shorten = false)
         {
@@ -61,6 +61,8 @@ public sealed partial class MainWindow : Window
     private ulong? deviceRevision;
     private Receiver[] receivers = Array.Empty<Receiver>();
     private Device[] discovered = Array.Empty<Device>();
+    private sealed record StereoCandidate(string Id, string[] MemberIds);
+    private StereoCandidate[] stereoCandidates = Array.Empty<StereoCandidate>();
 
     public MainWindow()
     {
@@ -346,6 +348,10 @@ public sealed partial class MainWindow : Window
         if (deviceRevision is ulong current && current >= revision) return receivers;
         deviceRevision = revision;
         discovered = result.GetProperty("devices").EnumerateArray().Select(ReadDevice).ToArray();
+        stereoCandidates = result.TryGetProperty("stereo_candidates", out var candidates)
+            ? candidates.EnumerateArray().Select(c => new StereoCandidate(c.GetProperty("id").GetString()!,
+                c.GetProperty("member_ids").EnumerateArray().Select(m => m.GetString()!).ToArray())).ToArray()
+            : Array.Empty<StereoCandidate>();
         RenderReceivers();
         return receivers;
     }
@@ -368,11 +374,31 @@ public sealed partial class MainWindow : Window
                          .GroupBy(r => r.Routes.First(d => d.Kind == "homepod" && d.Pair is not null).Pair!))
             {
                 var members = group.OrderByDescending(r => r.Routes.Any(d => d.Leader)).ThenBy(r => r.Id).ToArray();
+                if (members.Length > 2) continue;
                 var name = members.SelectMany(r => r.Routes).FirstOrDefault(d => d.GroupName is not null)?.GroupName
                     ?? string.Join(" + ", members.Select(r => r.Name));
                 list.RemoveAll(r => members.Contains(r));
                 list.Add(new Receiver("stereo:" + group.Key, name, members.Select(r => r.Routes[0]).ToArray(), members));
             }
+            foreach (var candidate in stereoCandidates)
+            {
+                var members = candidate.MemberIds.Select(id => individuals.FirstOrDefault(r => r.Id == id)).ToArray();
+                if (members.Length != 2 || members.Any(r => r is null)) continue;
+                var pairMembers = members.Select(r => r!).ToArray();
+                // Do not hide either individual until the user confirms the Home pair.
+                list.Add(new Receiver("candidate:" + candidate.Id,
+                    string.Join(" + ", pairMembers.Select(r => r.Name)),
+                    pairMembers.Select(r => r.Routes[0]).ToArray(), pairMembers, true));
+            }
+        }
+        // Keep the active group stoppable if discovery changes during a session.
+        if (output is { Members: not null } currentPair && (active.Count != 0 || recovering || pendingResume is not null)
+            && !list.Any(r => r.Id == currentPair.Id))
+            list.Add(currentPair);
+        else if (output is { Members: not null } idlePair && active.Count == 0 && !recovering && pendingResume is null)
+        {
+            output = list.FirstOrDefault(r => r.Id == idlePair.Id && !r.Candidate);
+            if (output is null) connectedRoute = null;
         }
         receivers = list.ToArray();
         RenderReceiverRows();
@@ -393,8 +419,11 @@ public sealed partial class MainWindow : Window
             });
             var details = new TextBlock
             {
-                Text = IsAvailable(receiver) ? receiver.Description(true)
-                    : $"{receiver.Description(true)} · {L("No disponible", "Unavailable")}",
+                Text = receiver.Candidate ? L("Posible pareja de Casa; requiere confirmación", "Possible Home pair; confirmation required")
+                    : receiver.Id.StartsWith("stereo:local:", StringComparison.Ordinal)
+                        ? L("Pareja confirmada localmente", "Locally confirmed Home pair") + " · " + receiver.Description(true)
+                        : IsAvailable(receiver) ? receiver.Description(true)
+                            : $"{receiver.Description(true)} · {L("No disponible", "Unavailable")}",
                 FontSize = 12,
                 Opacity = .72,
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -420,6 +449,15 @@ public sealed partial class MainWindow : Window
             row.Children.Add(label);
             row.Children.Add(action);
             row.Children.Add(copy);
+            if (receiver.Id.StartsWith("stereo:local:", StringComparison.Ordinal))
+            {
+                var forget = new Button { Content = L("Olvidar", "Forget"), Tag = receiver };
+                forget.Click += OnForgetStereoPair;
+                ToolTipService.SetToolTip(forget, L("Olvidar la confirmación local (no cambia Casa)", "Forget local confirmation (does not change Home)"));
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                Grid.SetColumn(forget, 3);
+                row.Children.Add(forget);
+            }
             Receivers.Children.Add(new Border { Child = row });
         }
     }
@@ -435,11 +473,14 @@ public sealed partial class MainWindow : Window
             var action = (Button)row.Children[1];
             var receiver = (Receiver)action.Tag;
             var connected = receiver.Id == output?.Id || active.ContainsKey(receiver.Id);
-            var label = connected ? L("Desconectar", "Disconnect") : L("Conectar", "Connect");
+            var label = receiver.Candidate ? L("Confirmar pareja", "Confirm pair")
+                : connected ? L("Desconectar", "Disconnect") : L("Conectar", "Connect");
             action.Content = label;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(action, $"{label} {receiver.Name}");
             action.Style = (Style)Root.Resources[connected ? "ReceiverDisconnectStyle" : "ReceiverConnectStyle"];
-            action.IsEnabled = !busy && (connected || (!synchronized && IsAvailable(receiver)));
+            var idle = !busy && active.Count == 0 && !recovering && pendingResume is null;
+            action.IsEnabled = receiver.Candidate ? idle : !busy && (connected || (!synchronized && IsAvailable(receiver)));
+            if (row.Children.Count > 3 && row.Children[3] is Button forget) forget.IsEnabled = idle;
             card.Style = (Style)Root.Resources[connected ? "ConnectedReceiverCardStyle" : "ReceiverCardStyle"];
         }
     }
@@ -463,7 +504,7 @@ public sealed partial class MainWindow : Window
         var deadline = System.Diagnostics.Stopwatch.StartNew();
         do
         {
-            receiver = (await ReadDevices()).FirstOrDefault(r => r.Routes.Any(d => d.Addresses.Contains(ip)));
+            receiver = (await ReadDevices()).FirstOrDefault(r => !r.Candidate && r.Routes.Any(d => d.Addresses.Contains(ip)));
             if (receiver is null) await Task.Delay(250);
         } while (receiver is null && deadline.Elapsed < TimeSpan.FromSeconds(6));
         if (receiver is null)
@@ -553,6 +594,18 @@ public sealed partial class MainWindow : Window
     private async void OnResume(object sender, RoutedEventArgs args) => await Run(async () =>
     {
         if (pendingResume is null) return;
+        if (output is { Members: not null } pair)
+        {
+            // Start a new group using current route identities rather than resuming
+            // stale endpoints after a topology/IP change.
+            await ReadDevices();
+            var current = receivers.FirstOrDefault(r => r.Id == pair.Id && IsCompletePair(r));
+            if (current is null)
+                throw new InvalidOperationException(L("Pareja estéreo no disponible.", "Stereo pair unavailable."));
+            await Stop();
+            await StartGroup(current.Members!, current);
+            return;
+        }
         try
         {
             await WithCancellation(() => NativeEngine.Invoke(new { command = "resume_streaming" }));
@@ -592,6 +645,15 @@ public sealed partial class MainWindow : Window
     private async void OnConnect(object sender, RoutedEventArgs args) => await Run(async () =>
     {
         if (sender is not Button { Tag: Receiver receiver }) return;
+        if (receiver.Candidate)
+        {
+            if (active.Count != 0 || recovering || pendingResume is not null) return;
+            if (!await Ask(L($"¿Es {receiver.Name} una pareja estéreo ya configurada y comprobada en Casa?",
+                $"Is {receiver.Name} an existing, verified stereo pair in Apple Home?"))) return;
+            await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["candidate:".Length..], enabled = true });
+            await ReadDevices();
+            return;
+        }
         if (pendingResume is not null) await Stop();
         if (synchronized)
         {
@@ -640,6 +702,14 @@ public sealed partial class MainWindow : Window
         else if (Multiple.IsOn == true) await Stream(receiver, "add_streaming");
         else if (await Ask(L($"¿Cambiar la reproducción a {receiver.Name}?", $"Switch playback to {receiver.Name}?")))
             await Stream(receiver, "start_streaming");
+    });
+
+    private async void OnForgetStereoPair(object sender, RoutedEventArgs args) => await Run(async () =>
+    {
+        if (sender is not Button { Tag: Receiver receiver } || active.Count != 0 || recovering || pendingResume is not null) return;
+        if (!await Ask(L("¿Olvidar la confirmación local?", "Forget the local Home pair confirmation?"))) return;
+        await NativeEngine.Invoke(new { command = "confirm_homepod_pair", id = receiver.Id["stereo:".Length..], enabled = false });
+        await ReadDevices();
     });
 
     private async Task<bool> Ask(string title) => await new ContentDialog

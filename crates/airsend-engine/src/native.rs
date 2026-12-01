@@ -232,13 +232,21 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
             )
             .await?,
         ),
+        "confirm_homepod_pair" => {
+            let id: String = argument(&mut request, "id")?;
+            let enabled: bool = argument(&mut request, "enabled")?;
+            app.confirm_homepod_pair(id, enabled)?;
+            host.updates.discovery.fetch_add(1, Ordering::Release);
+            Ok(Value::Null)
+        }
         "devices" => {
             let since: Option<u64> = argument(&mut request, "since")?;
             let revision = host.updates.discovery.load(Ordering::Acquire);
             if since == Some(revision) {
                 Ok(Value::Null)
             } else {
-                Ok(json!({ "revision": revision, "devices": app.discovered_devices()? }))
+                let (devices, candidates) = app.stereo_snapshot()?;
+                Ok(json!({ "revision": revision, "devices": devices, "stereo_candidates": candidates }))
             }
         }
         "take_error" => serialize(host.updates.error.lock().unwrap().take()),

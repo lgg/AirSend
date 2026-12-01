@@ -823,7 +823,7 @@ pub async fn start_group_streaming(
     let targets = {
         let discovery = app.discovery();
         let cache = discovery.cache.lock().map_err(|e| e.to_string())?;
-        let resolved = cap_core::groups::resolve_stereo_routes(cache.values().cloned().collect());
+        let resolved = app.resolve_stereo_snapshot(cache.values().cloned().collect()).0;
         let devices = device_ids
             .iter()
             .map(|id| {
@@ -839,7 +839,8 @@ pub async fn start_group_streaming(
             return Err("group_requires_two_receivers".into());
         }
         if stereo_pair
-            && (devices[0].tight_sync_id.is_none()
+            && (devices.iter().any(|d| d.kind != cap_core::DeviceKind::HomePod)
+                || devices[0].tight_sync_id.is_none()
                 || devices[0].tight_sync_id != devices[1].tight_sync_id)
         {
             return Err("incomplete_stereo_pair".into());
@@ -2162,15 +2163,43 @@ pub async fn set_receiver_volume(
 }
 
 impl AppHandle {
+    fn resolve_stereo_snapshot(&self, raw: Vec<Device>) -> (Vec<Device>, Vec<cap_core::groups::StereoCandidate>) {
+        // Candidate detection must see raw conflicts, not only normalized TSIDs.
+        let candidates = cap_core::groups::stereo_candidates(&raw);
+        let mut devices = cap_core::groups::resolve_stereo_routes(raw);
+        cap_core::groups::apply_confirmed_candidates(&mut devices, &candidates, |id|
+            self.store().get(format!("confirmed_homepod_pair:{id}")).and_then(|v| v.as_bool()) == Some(true));
+        let unconfirmed = candidates.into_iter().filter(|candidate|
+            !devices.iter().any(|d| d.tight_sync_id.as_deref() == Some(candidate.id.as_str()))).collect();
+        (devices, unconfirmed)
+    }
+
+    pub fn stereo_snapshot(&self) -> Result<(Vec<Device>, Vec<cap_core::groups::StereoCandidate>), String> {
+        let devices = self.discovery().cache.lock().map_err(|e| e.to_string())?
+            .values().cloned().collect();
+        Ok(self.resolve_stereo_snapshot(devices))
+    }
+
     pub fn discovered_devices(&self) -> Result<Vec<Device>, String> {
-        let devices = self
-            .discovery()
-            .cache
-            .lock()
-            .map_err(|e| e.to_string())?
-            .values()
-            .cloned()
-            .collect();
-        Ok(cap_core::groups::resolve_stereo_routes(devices))
+        Ok(self.stereo_snapshot()?.0)
+    }
+
+    pub fn confirm_homepod_pair(&self, id: String, enabled: bool) -> Result<(), String> {
+        let key = format!("confirmed_homepod_pair:{id}");
+        if !id.starts_with("local:") || id.len() > 128 {
+            return Err("invalid_stereo_candidate".into());
+        }
+        if enabled {
+            // Validate against the same live topology used for playback; do not
+            // allow an arbitrary pair supplied by the UI or by stale selection.
+            let cache = self.discovery().cache.lock().map_err(|e| e.to_string())?;
+            let raw: Vec<_> = cache.values().cloned().collect();
+            if !cap_core::groups::stereo_candidates(&raw).iter().any(|c| c.id == id) {
+                return Err("stereo_candidate_changed".into());
+            }
+            self.store().set(key, serde_json::Value::Bool(true))
+        } else {
+            self.store().delete(&key)
+        }
     }
 }

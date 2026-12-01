@@ -273,9 +273,9 @@ public sealed partial class MainWindow
 
     private static Device? GroupRoute(Receiver receiver, Receiver? pair) =>
         receiver.Routes.FirstOrDefault(route => route.Available && route.Addresses.Length != 0
-            && (pair is null || pair.Id == "stereo:" + route.Pair));
+            && (pair is null || (route.IsAirPlay && pair.Id == "stereo:" + route.Pair)));
 
-    private static bool IsCompletePair(Receiver receiver) => receiver.Members is { Length: 2 } members
+    private static bool IsCompletePair(Receiver receiver) => !receiver.Candidate && receiver.Members is { Length: 2 } members
         && members.All(member => GroupRoute(member, receiver) is not null);
 
     private async void OnGroupPlay(object sender, RoutedEventArgs args) => await Run(async () =>
