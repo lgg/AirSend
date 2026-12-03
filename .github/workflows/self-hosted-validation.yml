@@ -204,11 +204,7 @@ jobs:
               $checked++
             }
             Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
-            if ($hits -ne 0) { throw 'Private path detected in package' }
-            $stage = 'Stage portable package'
-            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
-            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
-            Move-Item -LiteralPath $publish -Destination $out
+            $stage = 'Prepare portable package'
             @(
               'AirSend Portable Preview - Windows x64',
               'Extract the entire ZIP into a writable folder and run AirSend.exe.',
@@ -216,7 +212,55 @@ jobs:
               'Quit the installed AirSend from its tray before playing audio in the preview.',
               'Do not run two senders against the same receiver or system audio device.',
               'To remove the preview, quit it from the tray and delete its folder.'
-            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            ) | Set-Content -LiteralPath (Join-Path $publish 'README-PORTABLE.txt') -Encoding UTF8
+            if ($hits -ne 0) {
+              $stage = 'Save local-only portable ZIP'
+              # The runner is the owner's PC. Keep the unpublishable archive
+              # exclusively on that PC, in the executing account's Downloads.
+              # No archive bytes, private paths or diagnostic excerpts are uploaded.
+              $downloads = $null
+              try {
+                $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+                $downloads = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
+              } catch {}
+              if ($downloads) {
+                $downloads = [Environment]::ExpandEnvironmentVariables($downloads)
+              } else {
+                $downloads = Join-Path $env:USERPROFILE 'Downloads'
+              }
+              if (-not [IO.Path]::IsPathRooted($downloads) -or $downloads.StartsWith('\\')) {
+                throw 'Downloads is not a local absolute directory'
+              }
+              if (-not (Test-Path -LiteralPath $downloads -PathType Container)) {
+                throw 'Runner account Downloads directory unavailable'
+              }
+              $zipName = 'AirSend-Portable-Preview-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT + '.zip'
+              $zip = Join-Path $downloads $zipName
+              if (Test-Path -LiteralPath $zip) { throw 'Local ZIP already exists' }
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $temporary = Join-Path $downloads ('.airsend-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+              try {
+                [IO.Compression.ZipFile]::CreateFromDirectory($publish, $temporary, [IO.Compression.CompressionLevel]::Optimal, $false)
+                $archive = [IO.Compression.ZipFile]::OpenRead($temporary)
+                try {
+                  if (-not ($archive.Entries | Where-Object { $_.FullName -eq 'AirSend.exe' }) -or
+                      -not ($archive.Entries | Where-Object { $_.FullName -eq 'airsend_engine.dll' })) {
+                    throw 'Local archive verification failed'
+                  }
+                } finally { $archive.Dispose() }
+                [IO.File]::Move($temporary, $zip)
+              } finally {
+                if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+              }
+              Write-Output "Local-only ZIP saved in runner account Downloads: $zipName"
+              Write-Output 'Private paths present: do not redistribute this archive. Public upload blocked.'
+              $stage = 'Public privacy gate (local ZIP saved)'
+              throw 'Private path detected in package'
+            }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
             Write-Output 'Portable build verified and staged for artifact upload.'
           } catch {
             Write-Output "Stopped at: $stage. No system tool installation attempted."
