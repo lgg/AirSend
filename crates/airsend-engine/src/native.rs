@@ -81,6 +81,7 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
         "start_discovery_stream" => {
             serialize(crate::start_discovery_stream(app.clone(), app.discovery()).await?)
         }
+        "rescan_discovery" => serialize(app.rescan_discovery().await?),
         "start_group_streaming" => serialize(
             crate::start_group_streaming_checked(
                 app.clone(),
@@ -276,9 +277,11 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
         }
         "devices" => {
             let since: Option<u64> = argument(&mut request, "since")?;
+            let force_refresh: bool = argument::<Option<bool>>(&mut request, "force_refresh")?.unwrap_or(false);
             let _query = host.updates.devices_query.lock().await;
             if app.store().get("stereo_pairs_visible").and_then(|v| v.as_bool()).unwrap_or(true) {
-                let _ = app.refresh_homepod_group_metadata().await?;
+                if force_refresh { let _ = app.recheck_homepod_group_metadata().await?; }
+                else { let _ = app.refresh_homepod_group_metadata().await?; }
             }
             let (mut devices, candidates) = app.stereo_snapshot()?;
             // mDNS address ordering is not meaningful. Canonicalize it before
@@ -288,7 +291,8 @@ async fn execute(host: &NativeHost, mut request: Map<String, Value>) -> Result<V
                 device.addresses.dedup();
             }
             devices.sort_by(|a,b| a.id.cmp(&b.id));
-            let mut snapshot = json!({ "devices": devices, "stereo_candidates": candidates });
+            let mut snapshot = json!({ "devices": devices, "stereo_candidates": candidates,
+                "confirmed_pairs": app.confirmed_homepod_pairs() });
             // A time-based expiry can change a pair without any DNS-SD event.
             // Compare effective snapshots, not only raw discovery revisions.
             {

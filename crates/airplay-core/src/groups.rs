@@ -95,6 +95,21 @@ pub struct StereoCandidate {
     pub member_ids: Vec<String>,
 }
 
+/// Recover the exact physical identities from a previously confirmed local ID.
+/// This is display-only information; it cannot establish live membership.
+pub fn confirmed_candidate_from_id(id: &str) -> Option<StereoCandidate> {
+    let parts: Vec<_> = id.split(':').collect();
+    let ["local", first, second, root] = parts.as_slice() else { return None; };
+    let a = crate::discovery::normalize_hardware_id(first)?;
+    let b = crate::discovery::normalize_hardware_id(second)?;
+    let root = valid_uuid(root)?;
+    if a >= b || id != format!("local:{a}:{b}:{root}") { return None; }
+    Some(StereoCandidate {
+        id: id.into(),
+        member_ids: vec![format!("hardware:{a}"), format!("hardware:{b}")],
+    })
+}
+
 fn group_route(device: &Device) -> bool {
     live(device) && airplay(device)
 }

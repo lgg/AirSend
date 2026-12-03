@@ -2,7 +2,7 @@ name: Self-hosted AirSend validation
 on:
   push:
     branches: [fix/speakers-scroll-homepod-pair]
-    paths: ['.github/workflows/self-hosted-validation.yml']
+    paths: ['.github/workflows/self-hosted-validation.yml', 'native/**', 'crates/**']
   workflow_dispatch:
 permissions:
   contents: read

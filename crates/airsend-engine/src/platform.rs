@@ -92,6 +92,15 @@ impl Settings {
         self.values.lock().unwrap().get(key.as_ref()).cloned()
     }
 
+    pub(crate) fn confirmed_keys(&self, prefix: &str) -> Vec<String> {
+        let values = self.values.lock().unwrap();
+        let mut keys: Vec<_> = values.iter().filter_map(|(key, value)| {
+            (value.as_bool() == Some(true)).then(|| key.strip_prefix(prefix)).flatten().map(str::to_owned)
+        }).collect();
+        keys.sort();
+        keys
+    }
+
     pub(crate) fn set(&self, key: impl Into<String>, value: Value) -> Result<(), String> {
         self.update(|values| {
             values.insert(key.into(), value);

@@ -29,6 +29,7 @@ public sealed partial class MainWindow : Window
     {
         public string Address(bool shorten = false)
         {
+            if (Routes.Length == 0) return "";
             var route = Routes[0];
             var address = route.Addresses.FirstOrDefault(a => !a.Contains(':'))
                 ?? route.Addresses.FirstOrDefault() ?? route.Host;
@@ -67,6 +68,7 @@ public sealed partial class MainWindow : Window
     private Device[] discovered = Array.Empty<Device>();
     private sealed record StereoCandidate(string Id, string[] MemberIds);
     private StereoCandidate[] stereoCandidates = Array.Empty<StereoCandidate>();
+    private StereoCandidate[] confirmedPairs = Array.Empty<StereoCandidate>();
 
     public MainWindow()
     {
@@ -245,9 +247,16 @@ public sealed partial class MainWindow : Window
         OutputName.Text = output?.Name ?? L("Ningún altavoz conectado", "No speaker connected");
         var canStop = active.Count != 0 || recovering || pendingResume is not null;
         tray.CanStop = canStop && !busy;
-        Play.Content = canStop ? L("Parar", "Stop") : L("Enviar audio del PC", "Send PC audio");
-        Play.Style = (Style)Root.Resources[canStop ? "StopAudioStyle" : "SendAudioStyle"];
-        Play.IsEnabled = !busy && (canStop || (output is not null && IsAvailable(output)));
+        var canSend = output is not null && IsAvailable(output);
+        var canRecheck = !canStop && output is { Retained: true } && output.Id.StartsWith("stereo:local:", StringComparison.Ordinal);
+        Play.Content = canStop ? L("Parar", "Stop") : canRecheck
+            ? L("Comprobar pareja", "Recheck pair") : L("Enviar audio del PC", "Send PC audio");
+        Play.IsEnabled = !busy && (canStop || canSend || canRecheck);
+        Play.Style = Play.IsEnabled && (canStop || (canSend && !canRecheck))
+            ? (Style)Root.Resources[canStop ? "StopAudioStyle" : "SendAudioStyle"]
+            : (Style)Application.Current.Resources["RoundedButtonStyle"];
+        ToolTipService.SetToolTip(Play, canRecheck
+            ? L("Comprueba la pareja antes de enviar audio.", "Recheck the pair before sending audio.") : null);
         Volume.IsEnabled = !busy && !recovering && pendingResume is null
             && (output is null || active.Count != 0 || IsAvailable(output));
         Resume.Visibility = pendingResume is not null ? Visibility.Visible : Visibility.Collapsed;
@@ -358,9 +367,9 @@ public sealed partial class MainWindow : Window
         ScanProgress.Visibility = Visibility.Visible;
         try
         {
-            await NativeEngine.Invoke(new { command = "start_discovery_stream" });
+            await NativeEngine.Invoke(new { command = "rescan_discovery" });
             await Task.Delay(1200);
-            await ReadDevices();
+            await ReadDevices(forceRefresh: true);
         }
         finally
         {
@@ -399,9 +408,9 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task<Receiver[]> ReadDevices(ulong? backgroundEpoch = null)
+    private async Task<Receiver[]> ReadDevices(ulong? backgroundEpoch = null, bool forceRefresh = false)
     {
-        var result = await NativeEngine.Invoke(new { command = "devices", since = deviceRevision });
+        var result = await NativeEngine.Invoke(new { command = "devices", since = deviceRevision, force_refresh = forceRefresh });
         // Do not mutate selection or acknowledge a revision from a background
         // poll that crossed a user operation. Explicit reads inside Run still
         // apply their own results; the next poll can request the skipped revision.
@@ -414,8 +423,13 @@ public sealed partial class MainWindow : Window
             ? candidates.EnumerateArray().Select(c => new StereoCandidate(c.GetProperty("id").GetString()!,
                 c.GetProperty("member_ids").EnumerateArray().Select(m => m.GetString()!).ToArray())).ToArray()
             : Array.Empty<StereoCandidate>();
+        var nextConfirmed = result.TryGetProperty("confirmed_pairs", out var confirmed)
+            ? confirmed.EnumerateArray().Select(c => new StereoCandidate(c.GetProperty("id").GetString()!,
+                c.GetProperty("member_ids").EnumerateArray().Select(m => m.GetString()!).ToArray())).ToArray()
+            : Array.Empty<StereoCandidate>();
         discovered = nextDevices;
         stereoCandidates = nextCandidates;
+        confirmedPairs = nextConfirmed;
         deviceRevision = revision;
         RenderReceivers();
         return receivers;
@@ -460,6 +474,20 @@ public sealed partial class MainWindow : Window
                 list.RemoveAll(r => members.Contains(r)
                     && (playingThisPair || (!active.ContainsKey(r.Id) && output?.Id != r.Id)));
                 list.Add(pair);
+            }
+            // A saved confirmation is a display record, not a routable pair.
+            // Retain it when deselected, unavailable, or freshly restarted.
+            foreach (var confirmed in confirmedPairs)
+            {
+                var id = "stereo:" + confirmed.Id;
+                if (list.Any(r => r.Id == id) || confirmed.MemberIds.Length != 2) continue;
+                var previous = receivers.FirstOrDefault(r => r.Id == id);
+                var members = confirmed.MemberIds.Select((memberId, index) =>
+                    individuals.FirstOrDefault(r => r.Id == memberId)
+                    ?? new Receiver(memberId, previous?.Members?.FirstOrDefault(m => m.Id == memberId)?.Name
+                        ?? $"HomePod {index + 1}", Array.Empty<Device>())).ToArray();
+                var name = previous?.Name ?? string.Join(" + ", members.Select(m => m.Name));
+                list.Add(new Receiver(id, name, Array.Empty<Device>(), members, Retained: true));
             }
             foreach (var candidate in stereoCandidates)
             {
@@ -542,6 +570,7 @@ public sealed partial class MainWindow : Window
             var copyLabel = L("Copiar dirección de ", "Copy address for ") + receiver.Name;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(copy, copyLabel);
             ToolTipService.SetToolTip(copy, copyLabel);
+            copy.IsEnabled = !receiver.Retained && receiver.Routes.Length != 0;
             copy.Click += (_, _) => CopyAddress(receiver, copy);
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Grid.SetColumn(copy, 2);
@@ -576,13 +605,14 @@ public sealed partial class MainWindow : Window
             var action = (Button)row.Children[1];
             var receiver = (Receiver)action.Tag;
             var connected = receiver.Id == output?.Id || active.ContainsKey(receiver.Id);
+            var retry = receiver.Retained && !connected && receiver.Id.StartsWith("stereo:local:", StringComparison.Ordinal);
             var label = receiver.Candidate ? L("Confirmar pareja", "Confirm pair")
-                : connected ? L("Desconectar", "Disconnect") : L("Conectar", "Connect");
+                : connected ? L("Desconectar", "Disconnect") : retry ? L("Comprobar", "Recheck") : L("Conectar", "Connect");
             action.Content = label;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(action, $"{label} {receiver.Name}");
             action.Style = (Style)Root.Resources[connected ? "ReceiverDisconnectStyle" : "ReceiverConnectStyle"];
             var idle = !busy && active.Count == 0 && !recovering && pendingResume is null;
-            action.IsEnabled = receiver.Candidate ? idle : !busy && (connected || (!synchronized && IsAvailable(receiver)));
+            action.IsEnabled = receiver.Candidate || retry ? idle : !busy && (connected || (!synchronized && IsAvailable(receiver)));
             if (row.Children.Count > 3 && row.Children[3] is Button forget) forget.IsEnabled = idle;
             card.Style = (Style)Root.Resources[connected ? "ConnectedReceiverCardStyle" : "ReceiverCardStyle"];
         }
@@ -720,13 +750,26 @@ public sealed partial class MainWindow : Window
         SetMuteStatus("off");
         SetAppCaptureWaiting(false);
         Status.Text = "";
-        // Remove retained active-only cards even when no DNS-SD event follows.
+        // Retain confirmed selection even if its observations expired while
+        // streaming. Force a fresh check instead of waiting for the cache.
         RenderReceivers();
+        if (!quitRequested && output is { Members: not null } && StereoPairs.IsOn == true)
+        {
+            await ReadDevices(forceRefresh: true);
+            if (output is { Retained: true })
+                Status.Text = L("Pareja guardada; comprueba la disponibilidad.", "Pair saved; recheck availability.");
+        }
     }
 
     private async void OnPlay(object sender, RoutedEventArgs args) => await Run(async () =>
     {
         if (active.Count != 0 || recovering || pendingResume is not null) await Stop();
+        else if (output is { Retained: true } pair && pair.Id.StartsWith("stereo:local:", StringComparison.Ordinal))
+        {
+            await ReadDevices(forceRefresh: true);
+            Status.Text = output is not null && IsAvailable(output)
+                ? "" : L("Pareja guardada; todavía no disponible.", "Pair saved; still unavailable.");
+        }
         else if (output is not null) await Stream(output, "start_streaming", connectedRoute);
     });
 
@@ -796,6 +839,14 @@ public sealed partial class MainWindow : Window
                 connectedRoute = null;
             }
             await ReadDevices();
+            return;
+        }
+        if (receiver.Retained && receiver.Id != output?.Id && receiver.Id.StartsWith("stereo:local:", StringComparison.Ordinal))
+        {
+            if (active.Count != 0 || recovering || pendingResume is not null) return;
+            await ReadDevices(forceRefresh: true);
+            Status.Text = receivers.Any(r => r.Id == receiver.Id && IsAvailable(r))
+                ? "" : L("Pareja guardada; todavía no disponible.", "Pair saved; still unavailable.");
             return;
         }
         if (pendingResume is not null) await Stop();
@@ -895,6 +946,7 @@ public sealed partial class MainWindow : Window
             && pair.StartsWith("local:", StringComparison.Ordinal)
             && (forgottenId is null || pair == forgottenId)
                 ? d with { Pair = null } : d).ToArray();
+        confirmedPairs = confirmedPairs.Where(p => forgottenId is not null && p.Id != forgottenId).ToArray();
         // Force a full snapshot, even if the engine revision has not changed.
         deviceRevision = null;
         if (!quitting) RenderReceivers();

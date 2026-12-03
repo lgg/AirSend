@@ -256,6 +256,7 @@ public sealed partial class MainWindow
                 throw;
             }
             RenderReceivers();
+            if (enabled) await ReadDevices(forceRefresh: true);
         });
     }
 

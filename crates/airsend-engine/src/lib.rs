@@ -150,6 +150,7 @@ pub struct DiscoveryState {
     cache: Mutex<HashMap<String, Device>>,
     group_info: Mutex<HashMap<String, GroupObservation>>,
     topology_revision: std::sync::atomic::AtomicU64,
+    browse_generation: std::sync::atomic::AtomicU64,
 }
 
 struct GroupObservation {
@@ -306,6 +307,10 @@ pub async fn discover_devices(timeout_ms: Option<u64>) -> Result<Vec<Device>, St
 }
 
 pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> Result<(), String> {
+    start_discovery_stream_inner(app, state, false)
+}
+
+fn start_discovery_stream_inner(app: AppHandle, state: &DiscoveryState, restart: bool) -> Result<(), String> {
     // Replay del cache: si el usuario pulsó "Buscar" otra vez, el listener de JS
     // se acaba de recrear con `known` vacío, así que reemitimos lo que ya
     // conocemos para rellenar la lista al instante.
@@ -322,16 +327,24 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
 
     // Lock + spawn + drop del guard antes de devolver. Sin await durante el lock,
     // así el std::sync::Mutex es seguro aunque la fn sea async.
-    let mut rx = {
+    let (mut rx, browse_generation) = {
         let mut slot = state.inner.lock().map_err(|e| e.to_string())?;
-        if slot.is_some() {
+        if slot.is_some() && !restart {
             tracing::debug!("discovery ya en curso, replayé {} cacheados", cached.len());
             return Ok(());
         }
         let discovery = Discovery::new().map_err(|e| e.to_string())?;
         let rx = discovery.browse_events().map_err(|e| e.to_string())?;
-        *slot = Some(discovery);
-        rx
+        let mut cache = state.cache.lock().map_err(|e| e.to_string())?;
+        let generation = state.browse_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if restart {
+            // Require a fresh announcement; do not make manual endpoints disappear.
+            for d in cache.values_mut().filter(|d| !d.manual) { d.available = false; }
+            state.topology_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+            state.group_info.lock().map_err(|e| e.to_string())?.clear();
+        }
+        if let Some(old) = slot.replace(discovery) { old.shutdown(); }
+        (rx, generation)
     };
 
     let app_pump = app.clone();
@@ -341,6 +354,7 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
                 DiscoveryEvent::Resolved(device) => {
                     let state = app_pump.discovery();
                     if let Ok(mut cache) = state.cache.lock() {
+                        if state.browse_generation.load(std::sync::atomic::Ordering::Acquire) != browse_generation { break; }
                         let group_claim = |d: &Device| cap_core::group_info::eligible(d)
                             || d.group_id.is_some() || d.tight_sync_id.is_some() || d.txt.contains_key("pgid");
                         let changed = (group_claim(&device)
@@ -358,6 +372,7 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
                 DiscoveryEvent::Removed(id) => {
                     let state = app_pump.discovery();
                     if let Ok(mut cache) = state.cache.lock() {
+                        if state.browse_generation.load(std::sync::atomic::Ordering::Acquire) != browse_generation { break; }
                         if let Some(device) = cache.get_mut(&id) {
                             if device.available {
                                 device.available = false;
@@ -377,6 +392,8 @@ pub async fn start_discovery_stream(app: AppHandle, state: &DiscoveryState) -> R
 
 pub async fn stop_discovery_stream(state: &DiscoveryState) -> Result<(), String> {
     let mut slot = state.inner.lock().map_err(|e| e.to_string())?;
+    let _cache = state.cache.lock().map_err(|e| e.to_string())?;
+    state.browse_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Some(discovery) = slot.take() {
         discovery.shutdown();
     }
@@ -2735,6 +2752,46 @@ impl AppHandle {
         }
     }
 
+    /// Manual Scan restarts DNS-SD only when idle; never disturb playback.
+    pub(crate) async fn rescan_discovery(&self) -> Result<(), String> {
+        let streaming = self.streaming();
+        let _operation = streaming.operation.lock().await;
+        let idle = streaming.inner.lock().await.is_none()
+            && streaming.standby.lock().map_err(|e| e.to_string())?.is_none();
+        start_discovery_stream_inner(self.clone(), self.discovery(), idle)
+    }
+
+    /// Explicit recheck ignores the normal refresh interval, but cannot probe
+    /// during streaming or standby. A concurrent Stop cancels the probe.
+    pub(crate) async fn recheck_homepod_group_metadata(&self) -> Result<bool, String> {
+        let streaming = self.streaming();
+        let generation = streaming.control.current();
+        let _operation = streaming.operation.lock().await;
+        if streaming.control.current() != generation
+            || streaming.inner.lock().await.is_some()
+            || streaming.standby.lock().map_err(|e| e.to_string())?.is_some() {
+            return Ok(false);
+        }
+        let mut token = streaming.control.subscribe(generation);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Ok(false),
+            result = self.refresh_homepod_group_metadata_locked(true) => match result {
+                // A changing topology will be retried by normal discovery.
+                Err(error) if error == "stereo_candidate_changed" => Ok(true),
+                other => other,
+            },
+        }
+    }
+
+    /// Persistent cards are intentionally independent of currently observed
+    /// membership. Never inject these saved identities into playback routes.
+    pub(crate) fn confirmed_homepod_pairs(&self) -> Vec<cap_core::groups::StereoCandidate> {
+        self.store().confirmed_keys("confirmed_homepod_pair:").into_iter()
+            .filter_map(|id| cap_core::groups::confirmed_candidate_from_id(&id))
+            .collect()
+    }
+
     // The caller holds the stream-operation lock. No synchronous cache guard
     // survives a network await, and every response is checked against its source.
     async fn refresh_homepod_group_metadata_locked(&self, force: bool) -> Result<bool, String> {
@@ -3145,6 +3202,56 @@ mod group_binding_tests {
         assert!(get_last_stereo_pair(&app).unwrap().is_none());
         assert!(get_last_device(app).unwrap().is_none());
     }
+    #[tokio::test]
+    async fn confirmed_pair_survives_disconnect_missing_discovery_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = format!("local:020000000001:020000000002:{PAIR}");
+        let key = format!("confirmed_homepod_pair:{id}");
+        let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        app.store().set(key.clone(), serde_json::Value::Bool(true)).unwrap();
+        app.store().set("confirmed_homepod_pair:local:invalid", serde_json::Value::Bool(true)).unwrap();
+        app.store().set(format!("confirmed_homepod_pair:local:020000000003:020000000004:{PAIR}"),
+            serde_json::Value::Bool(false)).unwrap();
+        clear_last_device(app.clone()).unwrap();
+        stop_streaming(app.clone(), app.streaming()).await.unwrap();
+        assert_eq!(app.confirmed_homepod_pairs().len(), 1);
+        assert!(app.stereo_snapshot().unwrap().0.is_empty());
+        drop(app);
+        let reopened = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        let pairs = reopened.confirmed_homepod_pairs();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].id, id);
+        assert_eq!(pairs[0].member_ids, vec!["hardware:020000000001", "hardware:020000000002"]);
+        assert!(reopened.stereo_snapshot().unwrap().0.is_empty());
+        reopened.confirm_homepod_pair(id, false).await.unwrap();
+        assert!(reopened.confirmed_homepod_pairs().is_empty());
+        assert!(reopened.store().get(key).is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_recheck_ignores_fresh_failed_probe_and_skips_standby() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = AppHandle::new(directory.path().into(), |_, _| {}).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut device = route("020000000001", "a", "127.0.0.1", PAIR);
+        device.port = listener.local_addr().unwrap().port();
+        app.discovery().cache.lock().unwrap().insert(device.id.clone(), device.clone());
+        app.discovery().group_info.lock().unwrap().insert(device.id.clone(),
+            GroupObservation { route: device, at: Instant::now(), info: None });
+        assert!(!app.refresh_homepod_group_metadata().await.unwrap());
+        let background = app.clone();
+        let task = tokio::spawn(async move { background.recheck_homepod_group_metadata().await });
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+        drop(socket);
+        task.await.unwrap().unwrap();
+        let state = app.streaming();
+        let generation = state.control.begin().generation;
+        *state.standby.lock().unwrap() = Some(PendingResume {
+            generation, targets: Vec::new(), latency_ms: 3000, group_mode: true, group_binding: None,
+        });
+        assert!(!tokio::time::timeout(Duration::from_secs(1), app.recheck_homepod_group_metadata()).await.unwrap().unwrap());
+    }
+
     #[tokio::test]
     async fn forget_all_removes_only_local_pair_confirmations() {
         let directory=tempfile::tempdir().unwrap();
