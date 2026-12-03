@@ -24,7 +24,8 @@
     <Content Include="../target/release/airsend_engine.dll" Link="airsend_engine.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="BuildRustEngine" BeforeTargets="PrepareForBuild">
-    <Exec WorkingDirectory="$(MSBuildProjectDirectory)/.." Command="cargo build --release --locked --target-dir target -p airsend-engine $(RustPreviewFeatures)" />
+    <Exec Condition="'$(UsePrebuiltRustEngine)' != 'true'" WorkingDirectory="$(MSBuildProjectDirectory)/.." Command="cargo build --release --locked --target-dir target -p airsend-engine $(RustPreviewFeatures)" />
+    <Error Condition="'$(UsePrebuiltRustEngine)' == 'true' And !Exists('$(MSBuildProjectDirectory)/../target/release/airsend_engine.dll')" Text="Prebuilt Rust engine is missing." />
   </Target>
   <Target Name="PublishWinUIResources" AfterTargets="Publish">
     <Copy SourceFiles="$(TargetDir)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
