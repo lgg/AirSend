@@ -109,13 +109,29 @@ jobs:
               temp = $env:TEMP
               tmp = $env:TMP
             }
-            foreach ($root in ($privateRootsByKind.Values | Where-Object { $_ -and $_.Length -gt 3 } | Select-Object -Unique)) {
-              if ($root) {
-                foreach ($variant in @($root, $root.Replace('\','/'), $root.ToLowerInvariant(), $root.Replace('\','/').ToLowerInvariant()) | Select-Object -Unique) {
-                  $remaps += "--remap-path-prefix=$variant=/_/build"
-                }
+            # Match both ordinary and extended-length Windows paths, including
+            # canonical paths returned by Rust/Cargo and case variants.
+            $roots = @($privateRootsByKind.Values | Where-Object { $_ -and $_.Length -gt 3 })
+            if ($env:USERPROFILE) {
+              $roots += (Join-Path $env:USERPROFILE '.cargo')
+              $roots += (Join-Path $env:USERPROFILE '.rustup')
+            }
+            foreach ($root in ($roots | Select-Object -Unique)) {
+              $variants = @($root, $root.Replace('\','/'), $root.ToLowerInvariant(), $root.ToUpperInvariant())
+              if ($root -match '^[A-Za-z]:\\') {
+                $variants += ('\\?\' + $root)
+                $variants += ('//?/' + $root.Replace('\','/'))
+              }
+              foreach ($variant in ($variants | Select-Object -Unique)) {
+                $remaps += "--remap-path-prefix=$variant=/_/build"
               }
             }
+            # MSVC can retain an absolute PDB name in PE debug metadata even
+            # if no PDB is distributed. Explicitly request a non-private name.
+            $remaps += '-C'
+            $remaps += 'link-arg=/PDBALTPATH:%_PDB%'
+            $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
+            $env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
             $env:CARGO_ENCODED_RUSTFLAGS = $remaps -join [char]31
             Run-Checked $stage { dotnet publish native/AirSend.csproj -c Release -p:Platform=x64 --self-contained true -p:PortablePreview=true -p:DebugType=None -p:DebugSymbols=false "-p:PathMap=$work=/_/src" -o target/native-publish }
             $stage = 'Portable package privacy verification'
@@ -165,6 +181,22 @@ jobs:
                     default { 'other package file' }
                   }
                   Write-Output "Privacy match: $label; root category: $($needle.Kind)."
+                  # Diagnose the origin without revealing any matched bytes,
+                  # private path components or filenames from the filesystem.
+                  if ($label -eq 'airsend_engine.dll') {
+                    $index = $ascii.IndexOf($latin.GetString([Text.Encoding]::UTF8.GetBytes($needle.Value)), [StringComparison]::OrdinalIgnoreCase)
+                    $kind = 'other or UTF-16 data'
+                    if ($index -ge 0) {
+                      $tail = $ascii.Substring($index, [Math]::Min(512, $ascii.Length - $index)).Split([char]0)[0]
+                      if ($index -ge 24 -and $ascii.Substring($index - 24, 4) -eq 'RSDS') { $kind = 'CodeView PDB record' }
+                      elseif ($tail -match '(?i)\.pdb(?:$|[^a-z0-9])') { $kind = 'PDB reference' }
+                      elseif ($tail -match '(?i)[\\/]\.cargo[\\/]registry[\\/]') { $kind = 'Cargo registry source' }
+                      elseif ($tail -match '(?i)[\\/]\.rustup[\\/]') { $kind = 'Rust toolchain source' }
+                      elseif ($tail -match '(?i)\.rs(?:$|[^a-z0-9])') { $kind = 'Rust source path' }
+                      elseif ($tail -match '(?i)\.(c|cpp|h)(?:$|[^a-z0-9])') { $kind = 'native source path' }
+                    }
+                    Write-Output "Privacy origin: $kind."
+                  }
                   break
                 }
               }
