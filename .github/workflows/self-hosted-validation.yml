@@ -91,6 +91,12 @@ jobs:
             $env:DOTNET_NOLOGO = '1'
             $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
             $stage = 'Rust core and engine tests'
+            # Tests do not need PDBs. Avoid MSVC PDB contention on the shared
+            # runner while preserving debug assertions and the full test suite.
+            $env:CARGO_PROFILE_DEV_DEBUG = '0'
+            $env:CARGO_PROFILE_TEST_DEBUG = '0'
+            $env:CARGO_INCREMENTAL = '0'
+            $env:CARGO_BUILD_JOBS = '4'
             Run-Checked $stage { cargo test --locked -p cap-core -p airsend-engine --lib }
             $stage = 'Native portable preview publish'
             $remaps = @()
