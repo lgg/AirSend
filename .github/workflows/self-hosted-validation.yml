@@ -150,7 +150,23 @@ jobs:
                   # Only fixed first-party names or fixed classifications are
                   # published. Never print the matching text or full filename.
                   $label = switch -Regex ($file.Name) {
-                    '^AirSend\.exe
+                    '^AirSend\.exe$' { 'AirSend.exe'; break }
+                    '^AirSend\.dll$' { 'AirSend.dll'; break }
+                    '^AirSend\.pri$' { 'AirSend.pri'; break }
+                    '^airsend_engine\.dll$' { 'airsend_engine.dll'; break }
+                    '^AirSend\.deps\.json$' { 'AirSend.deps.json'; break }
+                    '^AirSend\.runtimeconfig\.json$' { 'AirSend.runtimeconfig.json'; break }
+                    '\.dll$' { 'dependency DLL'; break }
+                    '\.xml$' { 'XML document'; break }
+                    '\.json$' { 'JSON metadata'; break }
+                    '\.pri$' { 'resource index'; break }
+                    '\.lib$' { 'import library'; break }
+                    '\.exe$' { 'dependency executable'; break }
+                    default { 'other package file' }
+                  }
+                  Write-Output "Privacy match: $label; root category: $($needle.Kind)."
+                  break
+                }
               }
               if ($found) { $hits++ }
               $checked++
