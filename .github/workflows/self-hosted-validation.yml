@@ -94,10 +94,26 @@ jobs:
             Run-Checked $stage { cargo test --locked -p cap-core -p airsend-engine --lib }
             $stage = 'Native portable preview publish'
             $remaps = @()
-            foreach ($root in @($work, $env:USERPROFILE, $env:RUNNER_TEMP, $env:RUNNER_WORKSPACE, $env:CARGO_HOME, $env:RUSTUP_HOME)) {
+            $privateRootsByKind = [ordered]@{
+              checkout = $work
+              profile = $env:USERPROFILE
+              home = $env:HOME
+              appdata = $env:APPDATA
+              localappdata = $env:LOCALAPPDATA
+              runnerTemp = $env:RUNNER_TEMP
+              runnerWorkspace = $env:RUNNER_WORKSPACE
+              githubWorkspace = $env:GITHUB_WORKSPACE
+              cargo = $env:CARGO_HOME
+              rustup = $env:RUSTUP_HOME
+              nuget = $env:NUGET_PACKAGES
+              temp = $env:TEMP
+              tmp = $env:TMP
+            }
+            foreach ($root in ($privateRootsByKind.Values | Where-Object { $_ -and $_.Length -gt 3 } | Select-Object -Unique)) {
               if ($root) {
-                $remaps += "--remap-path-prefix=$root=/_/build"
-                $remaps += "--remap-path-prefix=$($root.Replace('\','/'))=/_/build"
+                foreach ($variant in @($root, $root.Replace('\','/'), $root.ToLowerInvariant(), $root.Replace('\','/').ToLowerInvariant()) | Select-Object -Unique) {
+                  $remaps += "--remap-path-prefix=$variant=/_/build"
+                }
               }
             }
             $env:CARGO_ENCODED_RUSTFLAGS = $remaps -join [char]31
@@ -108,8 +124,15 @@ jobs:
               if (-not (Test-Path -LiteralPath (Join-Path $publish $required) -PathType Leaf)) { throw 'Required publish file missing' }
             }
             Get-ChildItem -LiteralPath $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
-            $privateRoots = @($work, $env:USERPROFILE, $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:RUNNER_TEMP, $env:RUNNER_WORKSPACE, $env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:RUSTUP_HOME) | Where-Object { $_ -and $_.Length -gt 3 } | Select-Object -Unique
-            $needles = @($privateRoots | ForEach-Object { $_; $_.Replace('\','/'); $_.Replace('\','\\') }) | Select-Object -Unique
+            $needles = @(
+              foreach ($entry in $privateRootsByKind.GetEnumerator()) {
+                if ($entry.Value -and $entry.Value.Length -gt 3) {
+                  foreach ($variant in @($entry.Value, $entry.Value.Replace('\','/'), $entry.Value.Replace('\','\\'))) {
+                    [pscustomobject]@{ Kind = $entry.Key; Value = $variant }
+                  }
+                }
+              }
+            )
             $latin = [Text.Encoding]::GetEncoding(28591)
             $checked = 0
             $hits = 0
@@ -120,9 +143,582 @@ jobs:
               $unicodeOdd = if ($bytes.Length -gt 1) { [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) } else { '' }
               $found = $false
               foreach ($needle in $needles) {
-                if ($ascii.IndexOf($latin.GetString([Text.Encoding]::UTF8.GetBytes($needle)), [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    $unicode.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    $unicodeOdd.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $found = $true; break }
+                if ($ascii.IndexOf($latin.GetString([Text.Encoding]::UTF8.GetBytes($needle.Value)), [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $unicode.IndexOf($needle.Value, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $unicodeOdd.IndexOf($needle.Value, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                  $found = $true
+                  # Only fixed first-party names or fixed classifications are
+                  # published. Never print the matching text or full filename.
+                  $label = switch -Regex ($file.Name) {
+                    '^AirSend\.exe
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'AirSend.exe'; break }
+                    '^AirSend\.dll
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'AirSend.dll'; break }
+                    '^AirSend\.pri
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'AirSend.pri'; break }
+                    '^airsend_engine\.dll
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'airsend_engine.dll'; break }
+                    '^AirSend\.deps\.json
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'AirSend.deps.json'; break }
+                    '^AirSend\.runtimeconfig\.json
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'AirSend.runtimeconfig.json'; break }
+                    '\.dll
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'dependency DLL'; break }
+                    '\.xml
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'XML document'; break }
+                    '\.json
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'JSON metadata'; break }
+                    '\.pri
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'resource index'; break }
+                    '\.lib
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'import library'; break }
+                    '\.exe
+              }
+              if ($found) { $hits++ }
+              $checked++
+            }
+            Write-Output "Privacy scan: $checked files checked, $hits matching private paths."
+            if ($hits -ne 0) { throw 'Private path detected in package' }
+            $stage = 'Stage portable package'
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { throw 'Artifact staging directory already exists' }
+            Move-Item -LiteralPath $publish -Destination $out
+            @(
+              'AirSend Portable Preview - Windows x64',
+              'Extract the entire ZIP into a writable folder and run AirSend.exe.',
+              'No installer. Settings and logs are stored in the adjacent data folder.',
+              'Quit the installed AirSend from its tray before playing audio in the preview.',
+              'Do not run two senders against the same receiver or system audio device.',
+              'To remove the preview, quit it from the tray and delete its folder.'
+            ) | Set-Content -LiteralPath (Join-Path $out 'README-PORTABLE.txt') -Encoding UTF8
+            Write-Output 'Portable build verified and staged for artifact upload.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
+      - name: Upload portable preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirSend-Portable-Preview-Windows-x64
+          path: ${{ runner.temp }}/airsend-portable-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean portable staging
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $out = Join-Path $env:RUNNER_TEMP ('airsend-portable-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          } catch { Write-Output 'Portable staging cleanup incomplete.' }
+ { 'dependency executable'; break }
+                    default { 'other package file' }
+                  }
+                  Write-Output "Privacy match: $label; root category: $($needle.Kind)."
+                  break
+                }
               }
               if ($found) { $hits++ }
               $checked++
