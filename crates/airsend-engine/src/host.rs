@@ -42,6 +42,10 @@ fn resolve_log_dir() -> Option<std::path::PathBuf> {
 /// vivo el writer non-blocking (se debe retener todo el lifetime del programa;
 /// si se dropea, los logs pendientes se pierden).
 pub fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    init_tracing_at(resolve_log_dir())
+}
+
+pub(crate) fn init_tracing_at(log_dir: Option<std::path::PathBuf>) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
@@ -52,7 +56,7 @@ pub fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         .with_target(true)
         .with_ansi(true);
 
-    let (file_layer, guard) = match resolve_log_dir() {
+    let (file_layer, guard) = match log_dir {
         Some(dir) => match std::fs::create_dir_all(&dir) {
             Ok(()) => {
                 let appender = tracing_appender::rolling::daily(&dir, "app.log");

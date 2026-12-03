@@ -71,6 +71,11 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Title = App.DisplayName;
+        WindowTitleBar.Title = App.DisplayName;
+#if PORTABLE_PREVIEW
+        Updates.Visibility = Visibility.Collapsed;
+#endif
         // Catch wheel events from the entire hit-testable content, including handled child controls.
         SpeakersView.AddHandler(UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(OnSpeakersWheel), true);

@@ -41,7 +41,7 @@ internal sealed class TrayIcon : IDisposable
             Flags = 7,
             CallbackMessage = Callback,
             Icon = icon,
-            Tip = "AirSend",
+            Tip = App.DisplayName,
             Info = "",
             InfoTitle = ""
         };

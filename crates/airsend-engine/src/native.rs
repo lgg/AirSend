@@ -34,8 +34,16 @@ impl NativeHost {
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        let root = std::env::var_os("APPDATA").ok_or("APPDATA unavailable")?;
-        let path = std::path::PathBuf::from(root).join("com.pablodiaz.conexionairplay");
+        // Preview builds never fall back to the installed application's data.
+        #[cfg(feature = "portable-preview")]
+        let path = std::env::current_exe().map_err(|e| e.to_string())?
+            .parent().ok_or("Preview executable directory unavailable")?.join("data");
+        #[cfg(not(feature = "portable-preview"))]
+        let path = std::path::PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA unavailable")?)
+            .join("com.pablodiaz.conexionairplay");
+        #[cfg(feature = "portable-preview")]
+        let log = Mutex::new(crate::host::init_tracing_at(Some(path.join("logs"))));
+        #[cfg(not(feature = "portable-preview"))]
         let log = Mutex::new(crate::host::init_tracing());
         let updates = Arc::new(Updates::default());
         let notifications = updates.clone();
