@@ -1,0 +1,108 @@
+name: Self-hosted AirSend validation
+on:
+  push:
+    branches: [fix/speakers-scroll-homepod-pair]
+    paths: ['.github/workflows/self-hosted-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: airsend-personal-windows-validation
+  cancel-in-progress: false
+jobs:
+  native:
+    # Never run untrusted pull requests or arbitrary dispatched branches.
+    if: github.repository == 'lgg/AirSend' && github.ref == 'refs/heads/fix/speakers-scroll-homepod-pair'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Mask local identity and paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $values = @($env:USERNAME, $env:USERPROFILE, $env:HOME, $env:HOMEPATH, $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP, $env:TMP, $env:RUNNER_TEMP, $env:RUNNER_WORKSPACE, $env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:RUSTUP_HOME, $env:DOTNET_ROOT, $env:NUGET_PACKAGES, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:WINDIR, $env:SystemRoot)
+          $values += @($env:Path -split ';')
+          foreach ($value in $values) {
+            if ($value -and $value.Length -ge 3) {
+              foreach ($variant in @($value, $value.Replace('\','/'), $value.ToLowerInvariant(), $value.Replace('\','/').ToLowerInvariant())) {
+                $escaped = $variant.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+                Write-Output "::add-mask::$escaped"
+              }
+            }
+          }
+          Write-Output 'Local path masks registered.'
+      - name: Checkout trusted revision and validate without installing tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $work = $null
+          $stage = 'checkout'
+          # All native output stays in memory. Publish only fixed messages and
+          # restricted compiler/error identifiers; never raw logs or paths.
+          function Run-Checked([string]$Name, [scriptblock]$Command) {
+            Write-Output "START: $Name"
+            $oldPreference = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = 'Continue'
+              $lines = @(& $Command 2>&1 | ForEach-Object { $_.ToString() })
+              $code = $LASTEXITCODE
+            } finally { $ErrorActionPreference = $oldPreference }
+            if ($Name -eq 'toolchain preflight') {
+              foreach ($line in $lines) {
+                if ($line -match '^(OK|MISSING OR UNAVAILABLE): (Git|Rust stable x64 MSVC toolchain and target|\.NET 10 SDK|Visual C\+\+ x64 compiler and linker|Windows SDK \(headers and x64 libraries\))$') { Write-Output $line }
+              }
+            }
+            if ($code -ne 0) {
+              foreach ($line in $lines) {
+                if ($line -match 'test result: (FAILED|ok)\. \d+ passed; \d+ failed; \d+ ignored') { Write-Output $Matches[0] }
+                if ($line -match '(?:error\[|\berror\s+)(E\d{4}|CS\d{4}|MSB\d{4}|NU\d{4}|NETSDK\d{4}|LNK\d{4}|C\d{4})\b') { Write-Output "Diagnostic: $($Matches[1])" }
+                if ($line -match '^---- ([A-Za-z0-9_:]+) stdout ----$') { Write-Output "Failed test: $($Matches[1])" }
+              }
+              Write-Output "FAILED: $Name (exit $code). No raw diagnostics published."
+              throw 'Validation stage failed'
+            }
+            foreach ($line in $lines) {
+              if ($line -match 'test result: ok\. \d+ passed; \d+ failed; \d+ ignored') { Write-Output $Matches[0] }
+            }
+            Write-Output "OK: $Name"
+          }
+          try {
+            if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+              Write-Output 'MISSING OR UNAVAILABLE: Git'
+              throw 'Git unavailable'
+            }
+            $work = Join-Path $env:RUNNER_TEMP ('airsend-validation-' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $work | Out-Null
+            Set-Location $work
+            $env:GIT_TERMINAL_PROMPT = '0'
+            Run-Checked 'git init' { git -c credential.helper= init --quiet }
+            Run-Checked 'git fetch' { git -c credential.helper= fetch --quiet --depth=1 https://github.com/lgg/AirSend.git $env:GITHUB_SHA }
+            Run-Checked 'git checkout' { git -c credential.helper= checkout --quiet --detach FETCH_HEAD }
+            $actual = @(& git rev-parse HEAD 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 1 -or $actual[0] -ne $env:GITHUB_SHA) { throw 'Unexpected revision' }
+            $stage = 'toolchain preflight'
+            Run-Checked $stage { powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/check-self-hosted-windows.ps1 }
+            $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+            $env:CARGO_TERM_COLOR = 'never'
+            $env:RUST_BACKTRACE = '0'
+            $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+            $env:DOTNET_NOLOGO = '1'
+            $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
+            $stage = 'Rust core and engine tests'
+            Run-Checked $stage { cargo test --locked -p cap-core -p airsend-engine --lib }
+            $stage = 'Native Windows publish'
+            Run-Checked $stage { dotnet publish native/AirSend.csproj -c Release -p:Platform=x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o target/native-publish }
+            Write-Output 'Native Windows build succeeded. No build files or raw logs uploaded.'
+          } catch {
+            Write-Output "Stopped at: $stage. No system tool installation attempted."
+            exit 1
+          } finally {
+            if ($work) {
+              try {
+                Set-Location $env:RUNNER_TEMP
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+              } catch { Write-Output 'Temporary checkout cleanup incomplete.' }
+            }
+          }
