@@ -129,3 +129,9 @@ The legacy Tauri interface does not expose local confirmation.
 
 Do not publish real device identifiers, names, local addresses, credentials,
 or raw diagnostic captures. Regression fixtures use synthetic data.
+
+## Self-hosted Windows preflight
+
+For local dependency inventory, run `powershell -NoProfile -File scripts/check-self-hosted-windows.ps1 -Full` from the checkout. Omit `-Full` for the native-only toolchain check. The script emits only fixed component names and status, and never installs a missing toolchain, SDK or application. It is not a build or a complete dependency/cache check.
+
+Do not route these public-repository workflows to a personal machine without first securing the runner's execution environment. GitHub Actions emits the runner and machine names during its own Set up job step, before workflow steps can mask them. A neutral, isolated Windows environment with a non-personal account and paths, or private CI with controlled log/artifact access, is necessary for the privacy requirement. Public PRs must not automatically execute on a persistent personal runner. Keep the existing hosted workflow configuration unchanged until a safe execution environment is verified. Missing prerequisites are reported for manual provisioning, not installed by CI.
